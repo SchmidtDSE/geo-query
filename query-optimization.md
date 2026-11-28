@@ -155,11 +155,12 @@ alongside the number. If coverage is concentrated in part of the study area, say
 breakdown is unavailable for the whole rather than giving a number with a caveat.
 
 ## 10. One-line rules
-<!-- prov: issue=#563 models=qwen3.6-35b-a3b,inkling-2-mini,deepseek-nimbus,glm-5.3-flash,mimo-v2.6-flash,gpt-oss,gemma-small,gemma,qwen3-small added=2026-11-28 cell=orig-vents-near-ebsa,car-20-native-bird-hotspots,car-21-native-reptile-hotspots,glob-brazil-first-protected tier=core -->
+<!-- prov: issue=#563,#560 models=minimax-m2,qwen3.6-35b-a3b,inkling-2-mini,deepseek-nimbus,glm-5.3-flash,mimo-v2.6-flash,gpt-oss,gemma-small,gemma,qwen3-small added=2026-11-28 cell=orig-vents-near-ebsa,car-20-native-bird-hotspots,car-21-native-reptile-hotspots,glob-brazil-first-protected tier=core -->
 
 - Select by the dataset's own attribute and exclude the few codes that don't belong; never type long code lists or `h0` sets.
 - `h3_cell_to_parent(cell, res)` takes the target resolution (`h3_cell_to_parent(h10, 8)`), not a number of steps.
 - A cell has `7^(fine − coarse)` children at a finer resolution (49 from res 8 to res 10).
 - Between OGC:CRS84 and EPSG:4326 use `ST_SetCRS`, never `ST_Transform`: the coordinates are the same, and `ST_Transform` swaps the axes.
+- Spheroid functions (`ST_Area_Spheroid`, `ST_Length_Spheroid`, `ST_Distance_Spheroid`) take the stored lon/lat geometry as it is; never wrap it in `ST_FlipCoordinates`.
 - Top X% by value: cut at `quantile_cont(value, 1 - X/100)` over distinct cells.
 - Never cross-join two layers to compute distances; use `h3_grid_disk` (H3 guide, *Distance Between Hexes*).

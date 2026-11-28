@@ -284,7 +284,8 @@ def test_lock_down_keeps_loaded_extensions_usable(tmp_path, monkeypatch):
 
 
 def test_lock_down_keeps_pre_2_sql_semantics(tmp_path, monkeypatch):
-    """Spheroid functions and arrow lambdas work for caller SQL after the lock (#443)."""
+    """Spheroid functions and arrow lambdas work for caller SQL after the lock (#443),
+    and the spheroid functions read stored lon/lat as it is (#560)."""
     monkeypatch.setenv("DUCKDB_TEMP_ROOT", str(tmp_path))
     con = _duckdb.connect(":memory:")
     con.sql(disable_persistent_secrets_sql())
@@ -292,11 +293,17 @@ def test_lock_down_keeps_pre_2_sql_semantics(tmp_path, monkeypatch):
     for stmt in spill_sql():
         con.sql(stmt)
     lock_down(con)
-    # lat/lon order, as h3-guide.md teaches: flip the stored lon/lat first.
+    # Stored lon/lat, unflipped: 1 degree of longitude at 37N is ~89 km.
     metres = con.sql(
-        "SELECT ST_Length_Spheroid(ST_FlipCoordinates('LINESTRING(-122 37, -121 37)'::GEOMETRY))"
+        "SELECT ST_Length_Spheroid('LINESTRING(-122 37, -121 37)'::GEOMETRY)"
     ).fetchall()[0][0]
     assert 88_000 < metres < 90_000
+    # A 1x1 degree box near Washington DC is ~9,700 km2 (lon -77 read as a
+    # latitude would give ~2,900).
+    km2 = con.sql(
+        "SELECT ST_Area_Spheroid('POLYGON((-77 38,-76 38,-76 39,-77 39,-77 38))'::GEOMETRY) / 1e6"
+    ).fetchall()[0][0]
+    assert 9_500 < km2 < 9_900
     assert con.sql("SELECT list_transform([1, 2], x -> x + 1)").fetchall()[0][0] == [2, 3]
 
 
