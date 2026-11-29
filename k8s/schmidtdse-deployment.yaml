@@ -66,8 +66,6 @@ spec:
         # through a retag.
         - name: APP_VERSION
           value: "v0.11.0"
-        - name: STAC_CATALOG_URL
-          value: "https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json"
         # NRP Ceph is read through the internal RGW, the server's default
         # (rook-ceph-rgw-nautiluss3.rook, plain http). The egress NetworkPolicy
         # (schmidtdse-networkpolicy.yaml) allows port 80 for it.

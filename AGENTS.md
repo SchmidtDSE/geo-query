@@ -71,7 +71,7 @@ The MCP server runs on the NRP Nautilus Kubernetes cluster, namespace `biodivers
 - **Dev:** `https://dev-duckdb-mcp.nrp-nautilus.io` — `k8s/dev-deployment.yaml`; must stay ≥2 replicas so cross-pod bugs surface here before prod
 - **Bench:** `bench-mcp-server-duckdb:8000` in-cluster, `https://bench-duckdb-mcp.nrp-nautilus.io` from outside NRP (bench token) — `k8s/bench-deployment.yaml`; glen-benchmark flights only, one query per pod, scaled up for a flight. Idle bench pods are within NRP's usage policy (small requests, large limits), so scaling down after a flight is tidying, not a requirement
 
-Replicas, resources, env (e.g. `STAC_CATALOG_URL`) and ingress timeouts live in `k8s/`;
+Replicas, resources, env (e.g. `S3_DEFAULT_ENDPOINT`) and ingress timeouts live in `k8s/`;
 read them there, or from the live cluster, rather than restating them here.
 
 **Auth and file access** are described in README → *Security*: named bearer tokens

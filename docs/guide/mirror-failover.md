@@ -40,22 +40,12 @@ In the app config (`layers-input.json`):
 If the app's `mcp_url` comes from a deployment env var rather than the config
 file, that is a manifest change: `kubectl apply` it, not just a rollout restart.
 
-### Don't guess the mirror host — ask the head
+### The head no longer reports the catalog
 
-A head reports the client-reachable URL of the catalog it is reading, so step 1
-can be read off the server instead of out of these manifests (#346):
-
-```bash
-curl -s https://duckdb-mcp.carlboettiger.info/version
-# {"version":"...","git_sha":"...",
-#  "stac_catalog_url":"https://minio.carlboettiger.info/public-data/stac/catalog.json",
-#  "public_base_url":"https://duckdb-mcp.carlboettiger.info"}
-```
-
-`/version` takes no MCP session and no auth token, so an app that has an
-`mcp_url` can derive its `catalog` at boot rather than carrying a hardcoded one
-that may be the very thing that's down. `browse_stac_catalog` reports the same
-URL in its header line.
+`/version` reports `version`, `git_sha` and `public_base_url` (where tiles are
+served). It used to report a `stac_catalog_url` too; that went with the STAC
+tools (#528), since the server reads no catalog. An app takes its `catalog` from
+its own configuration.
 
 ### Verify before declaring it done
 
@@ -113,18 +103,11 @@ Set these and point `mcp_url` at it (#268/#264; see [deployment.md](deployment.m
 ```
 S3_DEFAULT_ENDPOINT=minio.carlboettiger.info
 S3_SOURCES='[{"name":"minio","https_prefix":"https://minio.carlboettiger.info/","s3_prefix":"s3://"}]'
-STAC_CATALOG_URL=https://minio.carlboettiger.info/public-data/stac/catalog.json
 ```
-
-If your head reads the catalog over an address clients can't resolve (an
-in-cluster service DNS name, as the cirrus deployment does), also set
-`STAC_PUBLIC_CATALOG_URL` to the external URL of that same catalog — that is what
-`/version` and `browse_stac_catalog` advertise. It defaults to `STAC_CATALOG_URL`,
-so a head configured like the block above needs nothing.
 
 `s3://public-*` reads — and hex-tile reads, which honor the same default
 endpoint (#275) — then resolve to the mirror anonymously, with no per-query
-changes. Two caveats:
+changes. One caveat:
 
 - **Hex-tile builds write.** `register_hex_tiles` writes its pyramid to
   `s3://public-output` on the default backend, anonymously; the mirror must be
@@ -132,12 +115,6 @@ changes. Two caveats:
   Verified end-to-end in [#279](https://github.com/SchmidtDSE/geo-query/issues/279).
   To redirect *only* tile output while the default stays on Ceph, use a scoped
   entry: `{"name":"minio_output","secret":{"endpoint":"minio.carlboettiger.info","scope":"s3://public-output"}}`.
-- **Booting mid-outage.** With `STAC_CATALOG_URL` on the mirror the head starts
-  normally. Keeping the Ceph catalog URL requires `STAC_ALLOW_DEGRADED_START=true`
-  (#262) or fail-fast startup crashloops until the primary returns. A pod that
-  boots that way fails `/readyz` until its catalog loads (#429), so it serves
-  nothing while the primary is down; also set `STAC_READY_WITHOUT_CATALOG=true`
-  to keep it in service with an empty catalog.
 
 ## Zero-touch alternative
 

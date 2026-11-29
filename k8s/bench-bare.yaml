@@ -91,8 +91,6 @@ spec:
         env:
         - name: APP_VERSION
           value: "v0.10.0"
-        - name: STAC_CATALOG_URL
-          value: "https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json"
         # One query at a time per pod (#530); more replicas carry the load.
         - name: MCP_QUERY_CONCURRENCY
           value: "1"
