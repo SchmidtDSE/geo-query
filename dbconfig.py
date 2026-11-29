@@ -214,6 +214,25 @@ def spill_sql() -> list[str]:
 # absent: it would reach unencrypted in-cluster services.
 _REMOTE_PREFIXES = ("s3://", "https://")
 
+# DuckDB 2.0's httpfs reads the system CA bundle from disk to verify every TLS
+# connection, and enable_external_access=false refuses that read unless the file
+# is allowed (#577). Without it, every S3 source or https URL reached over TLS
+# fails (rustfs, source.coop on AWS, caller endpoints); plain-http internal Ceph
+# does not notice. Only the bundle file itself is admitted, read-only public
+# certificates, never its directory. These are the paths DuckDB itself tries.
+_CA_BUNDLE_CANDIDATES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+)
+
+
+def ca_bundle_paths() -> list[str]:
+    """The CA bundle files present on this host, for `allowed_paths` (#577)."""
+    return [p for p in _CA_BUNDLE_CANDIDATES if os.path.isfile(p)]
+
 
 def disable_persistent_secrets_sql() -> str:
     """Run first on a fresh connection, before any CREATE SECRET.
@@ -272,6 +291,9 @@ def lock_down(conn, extra_dirs=()) -> None:
         if d and "://" not in d:
             allowed.append(d.rstrip("/") + "/")
     conn.sql("SET allowed_directories=[" + ", ".join(f"'{sql_quote(a)}'" for a in allowed) + "]")
+    bundles = ca_bundle_paths()
+    if bundles:
+        conn.sql("SET allowed_paths=[" + ", ".join(f"'{sql_quote(p)}'" for p in bundles) + "]")
     conn.sql("SET autoinstall_known_extensions=false")
     conn.sql("SET autoload_known_extensions=false")
     conn.sql("SET allow_community_extensions=false")
