@@ -1106,27 +1106,18 @@ async def _readyz(_request):
     return JSONResponse({"ok": True, "version": APP_VERSION})
 
 
-def _public_catalog_url() -> str:
-    """The catalog URL clients should use: STAC_PUBLIC_CATALOG_URL, else STAC_CATALOG_URL."""
-    return (os.environ.get("STAC_PUBLIC_CATALOG_URL", "").strip()
-            or os.environ.get("STAC_CATALOG_URL", "").strip())
-
-
 async def _version(_request):
     # App version + git SHA of the running image (issue #221). Lets consumers and
     # ops confirm what's deployed without cluster access.
     #
     # Also the server's self-configuration surface (#346): a client that holds only
-    # an `mcp_url` can GET <root>/version and learn where to fetch the catalog and
-    # tiles, with no MCP session and no markdown parsing. That closes the failure
-    # mode where a client's hardcoded `catalog` URL is down while this head is
-    # healthy on a mirror. Only *public* URLs go here — this route is deliberately
-    # auth-exempt. The server no longer reads the catalog (#528); the URL is a
-    # pointer from the deployment's config, for clients such as wyoming's proxy.
+    # an `mcp_url` can GET <root>/version and learn where tiles are served, with no
+    # MCP session. Only *public* URLs go here — this route is deliberately
+    # auth-exempt. The catalog URL was dropped with the STAC tools (#528): the
+    # server no longer reads a catalog, and no client read the field.
     return JSONResponse({
         "version": APP_VERSION,
         "git_sha": GIT_SHA,
-        "stac_catalog_url": _public_catalog_url(),
         "public_base_url": _public_base_url(),
         **({"guidance_dropped": GUIDANCE_DROPPED} if GUIDANCE_DROPPED else {}),
     })

@@ -1,43 +1,10 @@
 # Private Data Access
 
-The server supports private STAC catalogs and private S3 buckets. Query credentials are supplied per call by the deployment, never by the model, and scoped to that request only. They are never logged, cached, or shared between clients. Catalog scope is different: it is a property of the deployment, not an argument.
+The server supports private S3 buckets. Query credentials are supplied per call by the deployment, never by the model, and scoped to that request only. They are never logged, cached, or shared between clients.
 
 ## Private STAC catalog
 
-Point the deployment at its own catalog and supply the bearer token through the environment:
-
-```yaml
-env:
-  - name: STAC_CATALOG_URL
-    value: https://your-app.example.org/stac/catalog.json
-  - name: STAC_CATALOG_TOKEN
-    valueFrom:
-      secretKeyRef: { name: stac-catalog, key: token }
-```
-
-The token is forwarded as `Authorization: Bearer <token>` when fetching catalog JSON, and never travels in a JSON-RPC body.
-
-::: warning Catalog scope is not a tool argument
-`get_stac_details`, `get_collection` and `browse_stac_catalog` took `catalog_url` and
-`catalog_token` until [#420](https://github.com/SchmidtDSE/geo-query/issues/420).
-They do not any more: an argument the model supplies is an argument the model can change,
-which let an agent reach datasets outside the ones its app configures. A client that still
-sends them is not broken — unknown arguments are dropped during validation — but the value
-is ignored and lookups resolve against the deployment's own catalog.
-
-A client that already holds the STAC JSON can still skip the fetch entirely by passing it
-inline as `collection` (or `catalog` for `browse_stac_catalog`). That remains the primary
-contract; see [catalog sourcing](https://github.com/SchmidtDSE/geo-query/blob/main/docs/architecture/catalog-sourcing.md).
-:::
-
-The model sees *only* the collections your app configures: whole-catalog discovery
-(`browse_stac_catalog` / `catalog://list`) is off by default (`STAC_DISCOVERY` unset or `0`),
-so those never appear in `tools/list` and the model is not told about a tool it cannot call.
-Per-dataset lookup (`get_stac_details`, `get_collection`, `catalog://{id}`) is unaffected.
-
-::: tip Serving a private catalog
-If you use oauth2-proxy for browser access, add a parallel nginx `auth_request` bypass for the `/stac/` path that accepts a static shared token via the `Authorization` header. This allows the MCP server to fetch catalog metadata without a browser OAuth session.
-:::
+The server reads no STAC catalog (#528). A private catalog is the client's concern: glen reads its app's catalog in the browser, and any STAC client can be pointed at it with its own credentials. Paths taken from it work as-is in `query` and `register_hex_tiles`, which read published https paths as `s3://`.
 
 ## Private S3 data
 

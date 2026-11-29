@@ -296,24 +296,11 @@ Required settings are documented in [query-setup.md](query-setup.md) and automat
 
 ## Private Data Access
 
-The server supports private STAC catalogs and private S3 buckets. Query credentials are supplied per-call by the client and are scoped to that request only — they are never logged, cached, or shared between clients. Catalog scope is *not*: which catalog this server reads is a property of the deployment.
+The server supports private S3 buckets. Query credentials are supplied per call and scoped to that request only. They are never logged, cached, or shared between clients.
 
 ### Private STAC catalog
 
-Point the deployment at its own catalog and give it the bearer token in the environment:
-
-```yaml
-env:
-  - name: STAC_CATALOG_URL
-    value: https://your-app.example.org/stac/catalog.json
-  - name: STAC_CATALOG_TOKEN
-    valueFrom:
-      secretKeyRef: { name: stac-catalog, key: token }
-```
-
-The token is forwarded as `Authorization: Bearer <token>` when fetching catalog JSON, and never appears in a JSON-RPC body. The tools take no `catalog_url` / `catalog_token` arguments — an app's data universe is configured once, not re-decided by the model on every call (#420). A client that already holds the STAC JSON can still pass it inline as `collection` / `catalog` to skip the fetch.
-
-> **Serving a private catalog**: The catalog endpoint needs to accept bearer token authentication for machine-to-machine access. If you are using oauth2-proxy for human (browser) access, add a parallel nginx `auth_request` bypass for the `/stac/` path that accepts a static shared token via the `Authorization` header. This allows the MCP server to fetch catalog metadata without requiring a browser OAuth session.
+The server reads no STAC catalog (#528). A private catalog is the client's concern: glen reads its app's catalog in the browser, and any STAC client can be pointed at it with its own credentials. Paths taken from it work as-is in `query` and `register_hex_tiles`, which read published https paths as `s3://`.
 
 ### Private S3 data
 
