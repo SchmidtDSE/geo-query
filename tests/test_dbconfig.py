@@ -243,6 +243,42 @@ def test_lock_down_refuses_local_access(tmp_path, monkeypatch, sql):
         con.sql(sql).fetchall()
 
 
+def test_lock_down_admits_only_the_ca_bundle(tmp_path, monkeypatch):
+    """DuckDB 2.0 verifies TLS with the system CA bundle read from disk; the lock
+    admits that one file and nothing beside it (#577)."""
+    import dbconfig
+    bundle = tmp_path / "certs" / "ca-certificates.crt"
+    bundle.parent.mkdir()
+    bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+    (bundle.parent / "other.pem").write_text("x")
+    monkeypatch.setattr(dbconfig, "_CA_BUNDLE_CANDIDATES", (str(bundle), str(tmp_path / "missing.pem")))
+    con = _locked_conn(tmp_path, monkeypatch)
+    allowed = con.sql("SELECT current_setting('allowed_paths')").fetchall()[0][0]
+    assert list(allowed) == [str(bundle)]
+    assert con.sql(f"SELECT length(content) FROM read_text('{bundle}')").fetchall()[0][0] > 0
+    for refused in (str(bundle.parent / "other.pem"), "/etc/passwd"):
+        with _pytest.raises(_duckdb.Error):
+            con.sql(f"SELECT * FROM read_text('{refused}')").fetchall()
+
+
+@_pytest.mark.skipif(not __import__("dbconfig").ca_bundle_paths(), reason="no system CA bundle")
+def test_lock_down_reads_over_tls(tmp_path, monkeypatch):
+    """A locked connection can still open a TLS connection (#577): the CA bundle
+    read is what DuckDB 2.0 refused. Needs network; skipped when offline."""
+    monkeypatch.setenv("DUCKDB_TEMP_ROOT", str(tmp_path))
+    con = _duckdb.connect(":memory:")
+    con.sql(disable_persistent_secrets_sql())
+    con.sql("LOAD httpfs")
+    for stmt in spill_sql():
+        con.sql(stmt)
+    lock_down(con)
+    try:
+        n = con.sql("SELECT length(content) FROM read_text('https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json')").fetchall()[0][0]
+    except _duckdb.IOException as e:
+        _pytest.skip(f"no network: {e}")
+    assert n > 0
+
+
 def test_lock_down_still_spills(tmp_path, monkeypatch):
     monkeypatch.setenv("DUCKDB_TEMP_ROOT", str(tmp_path))
     con = _duckdb.connect(":memory:")
