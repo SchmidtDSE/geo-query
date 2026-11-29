@@ -159,6 +159,17 @@ EXECUTABLE = {
         "<B frac or 1>": "w1 + w2",
         "<B filter>": "TRUE",
     },
+    # coarse-A branch of "percent of A that is B" (#563 qwen3.6 study, F1): B (NWI,
+    #   native h10) summed to A's h8 cell by area; A = ACE BioRankSW 5 (native h8).
+    #   The car-31 shape that small models had scored by MAX-over-children.
+    "h3-guide.md:8ad94cef56": {
+        "<A hex>": ACE,
+        "<A frac or 1>": "1",
+        "<A filter>": "BioRankSW = 5",
+        "<B hex>": NWI,
+        "<B frac or 1>": "1",
+        "<B filter>": "state_code = 'CA' AND WETLAND_TYPE = 'Freshwater Emergent Wetland'",
+    },
     # parent-resolution join (#402): a fine dataset's pre-computed h6 column joined
     #   to a coarse dataset indexed at h6. Binds `elevation` on GEBCO and
     #   `feature_type` on geomorphology, so a rename on either side fails here.
@@ -191,10 +202,10 @@ FRAGMENTS = {
     # --- h3-guide.md ---
     "h3-guide.md:523cd143ac": "two-query block; the per-group form needs a literal `state` column not present in a clean mapping",
     "h3-guide.md:da9876be19": "incomplete — `FROM ...` ellipsis (great-circle distance illustration)",
-    "h3-guide.md:e258e8fec8": "bare JOIN clauses over undefined dataset_a/b, wdpa/gfw (resolution-conversion idiom)",
+    "h3-guide.md:69b6d2e18e": "bare JOIN clauses over undefined dataset_a/b, wdpa/gfw (resolution-conversion idiom)",
     "h3-guide.md:598ddf3355": "needs dataset-specific columns (_cng_fid, amount, state_id); no representative mapping",
     "h3-guide.md:e2dfe983ec": "CTE fragment referencing an undefined `flat_funding` relation",
-    "h3-guide.md:ec06ef4087": "CTE fragment referencing undefined `countries`/`carbon_data` relations",
+    "h3-guide.md:e9f7c24138": "CTE fragment referencing undefined `countries`/`carbon_data` relations (one fraction per native cell)",
     "h3-guide.md:db0d89b068": "two-query block over generic `value`/`class` columns (SUM vs MODE illustration)",
     "h3-guide.md:b774ac61d1": "single-layer fractional overlay over a literal `class` column; no mapped dataset uses that column name (cwhr13 uses `whr13num`)",
     "h3-guide.md:1ccc1fb7d7": "references an undefined `mask` relation (DPP mask-first illustration)",

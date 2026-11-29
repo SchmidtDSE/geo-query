@@ -113,8 +113,8 @@ WHERE site = 'O''Brien Ranch'   -- correct
 WHERE site = 'O'Brien Ranch'    -- parse error
 ```
 
-## 7. Filter no-data values before SUM / AVG
-<!-- prov: issue=#243,#244,#549 models=gemma,glm-5,kimi added=2026-08-12 cell=sum-amount-safe tier=core -->
+## 7. Filter no-data values and sentinels before aggregating or comparing
+<!-- prov: issue=#243,#244,#549,#563 models=gemma,glm-5,kimi,qwen3.6-35b-a3b added=2026-11-29 cell=sum-amount-safe tier=core -->
 
 A single `NaN` turns the entire aggregate into `NaN` — one no-data cell poisons a
 whole `SUM` or `AVG`. No-data shows up as literal `NaN`, or as sentinel codes a
@@ -127,6 +127,9 @@ FROM read_parquet('<hex>')
 WHERE <value> IS NOT NULL AND NOT isnan(<value>)
   AND lc_class <> 0;   -- the dataset's fill value
 ```
+
+A sentinel also passes comparisons: `STATUS_YR < 1950` matches the `0` that means
+unknown, so write `STATUS_YR > 0 AND STATUS_YR < 1950`.
 
 Take the sentinel codes from the dataset's STAC description, and keep classes it
 names as real (water, open sea) unless the question excludes them. A `NaN` total or a
