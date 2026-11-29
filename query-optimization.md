@@ -19,8 +19,8 @@ ring cell's h0 from `h3_cell_to_parent(cell, 0)` (H3 guide, *Distance Between He
 ## 2. Start with a small geographic reference dataset
 <!-- prov: issue=#83,#87 models=unrecorded added=2026-08-12 cell=mask-before-aggregate tier=core -->
 
-Use `regions/hex/**` or `countries.parquet` as the first CTE to establish geographic
-scope before joining large thematic datasets (PADUS, carbon, wetlands, species).
+Use a region or country hex dataset from the catalog as the first CTE to establish
+geographic scope before joining large thematic datasets (PADUS, carbon, wetlands, species).
 
 ```sql
 WITH scope AS (
@@ -155,7 +155,7 @@ alongside the number. If coverage is concentrated in part of the study area, say
 breakdown is unavailable for the whole rather than giving a number with a caveat.
 
 ## 10. One-line rules
-<!-- prov: issue=#563,#560 models=minimax-m2,qwen3.6-35b-a3b,inkling-2-mini,deepseek-nimbus,glm-5.3-flash,mimo-v2.6-flash,gpt-oss,gemma-small,gemma,qwen3-small added=2026-11-28 cell=orig-vents-near-ebsa,car-20-native-bird-hotspots,car-21-native-reptile-hotspots,glob-brazil-first-protected tier=core -->
+<!-- prov: issue=#563,#560,#437,#438,#439,#440 models=nemotron-3.5-super-vl,beam-1.0,deepseek-v4.1-flash,minimax-m2,qwen3.6-35b-a3b,inkling-2-mini,deepseek-nimbus,glm-5.3-flash,mimo-v2.6-flash,gpt-oss,gemma-small,gemma,qwen3-small added=2026-11-28 cell=orig-vents-near-ebsa,car-20-native-bird-hotspots,car-21-native-reptile-hotspots,glob-brazil-first-protected,bosl-nearest-fishing-jarvis,tplca-cd-failed-measures,tpl-nj-municipalities,commentary-ca-rare-plants-inside-outside tier=core -->
 
 - Select by the dataset's own attribute and exclude the few codes that don't belong; never type long code lists or `h0` sets.
 - `h3_cell_to_parent(cell, res)` takes the target resolution (`h3_cell_to_parent(h10, 8)`), not a number of steps.
@@ -164,3 +164,7 @@ breakdown is unavailable for the whole rather than giving a number with a caveat
 - Spheroid functions (`ST_Area_Spheroid`, `ST_Length_Spheroid`, `ST_Distance_Spheroid`) take the stored lon/lat geometry as it is; never wrap it in `ST_FlipCoordinates`.
 - Top X% by value: cut at `quantile_cont(value, 1 - X/100)` over distinct cells.
 - Never cross-join two layers to compute distances; use `h3_grid_disk` (H3 guide, *Distance Between Hexes*).
+- A nearest search never restricts `h0` to the origin's partition; widen the `h3_grid_disk` ring until it finds a hit.
+- Never `SUM(DISTINCT value)` or keep one representative cell per feature: deduplicate on the feature id (and the geography it is joined to).
+- Counts, ranks and indices per cell (richness, BioRank) are not additive: compare groups by the area-weighted mean `SUM(v * w * area) / SUM(w * area)`; never sum them or divide them by area.
+- A place name is a label, not a key: count or join places by an id (`GEOID`, FIPS) or by (county, name).

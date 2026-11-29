@@ -282,8 +282,6 @@ If the dataset has a coverage-fraction column (e.g. `cover_frac`), DISTINCT stil
 
 **Validation:** Protected percentages must be ≤ 100%. If you see >100%, you're double-counting.
 
-Check the dataset's STAC description — it will note when DISTINCT is required.
-
 ---
 
 ### Problem 3 — Raster pixels (raster-derived datasets)
@@ -358,7 +356,7 @@ LEFT JOIN read_parquet('<conserved-areas hex-weights-res8>') p USING (h8, h0);
 
 The land grid has a row for every land cell in the region, so it is both the weight and the denominator — no `h3_cell_area()` call and no separate mask.
 
-When no weights asset is published at the coarse resolution — or the finer layer carries **only presence**, no fraction column — roll the fine layer up yourself: a coarse parent's value is the **mean over its res-10 land children**, `SUM(child value) / <children per parent>` (`7` per resolution step res-10 → res-9, `49` for two res-10 → res-8). It is the same reduction whether the child value is a weight, a coverage fraction, or a 0/1 presence flag — presence at the finer resolution *is* the fraction, so average it. Reduce multiple units overlapping **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first; but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children** — that scores a whole parent as covered when a single child is, and the overstatement grows with the children per parent.
+When no weights asset is published at the coarse resolution — or the finer layer carries **only presence**, no fraction column — roll the fine layer up yourself: a coarse parent's value is the **mean over its res-10 land children**: `AVG` over the land grid's children, with a child the fine layer lacks counting as 0. It is the same reduction whether the child value is a weight, a coverage fraction, or a 0/1 presence flag — presence at the finer resolution *is* the fraction, so average it. Reduce multiple units overlapping **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first; but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children** — that scores a whole parent as covered when a single child is, and the overstatement grows with the children per parent.
 
 Averaging a res-10 presence flag over the land children of a res-8 feature:
 
