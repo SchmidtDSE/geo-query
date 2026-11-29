@@ -234,14 +234,15 @@ def first_row(rel):
 
 
 def pin_sql_semantics(conn) -> None:
-    """Keep the SQL that caller queries see the same as on DuckDB 1.5 (#443).
+    """Fix two DuckDB 2.0 settings that caller SQL cannot SET once the
+    connection is locked (#443).
 
-    DuckDB 2.0 changed two things the guidance and the models rely on, and
-    caller SQL cannot SET them back once the connection is locked:
-    - The spheroid functions (`ST_Length_Spheroid` and friends) raise until
-      `geometry_always_xy` is set. `false` keeps the 1.5 lat/lon reading that
-      h3-guide.md teaches with `ST_FlipCoordinates`. Moving to `true` (the 2.1
-      default) is a guidance change and needs a benchmark gate.
+    - The spheroid functions (`ST_Area_Spheroid`, `ST_Length_Spheroid`,
+      `ST_Distance_Spheroid`) raise until `geometry_always_xy` is set. `true`
+      (the 2.1 default) reads lon/lat, the order every catalog GeoParquet uses,
+      so `ST_Area_Spheroid(geom)` is correct as models now write it. Since #533
+      dropped the flip recipe, about 92% of their spheroid calls are unflipped,
+      and `false` made them NaN or silently wrong (#560).
     - Arrow lambdas (`x -> x + 1`) are a binder error. Models may still write
       them, so the old syntax stays enabled; `lambda x: ...` works as well.
     """
@@ -251,7 +252,7 @@ def pin_sql_semantics(conn) -> None:
         "SELECT count(*) FROM duckdb_settings() WHERE name = 'geometry_always_xy'"
     ).fetchall()[0][0]
     if spatial:
-        conn.sql("SET geometry_always_xy=false")
+        conn.sql("SET geometry_always_xy=true")
 
 
 def lock_down(conn, extra_dirs=()) -> None:
