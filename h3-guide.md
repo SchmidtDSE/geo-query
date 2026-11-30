@@ -1,12 +1,12 @@
 # H3 Geospatial Indexing
-<!-- prov: issue=#49,#522,#528,#563 models=minimax-m2,deepseek-v4-flash,mimo-v2.6-flash,glm-5.3-flash,glm-5 added=2026-11-28 cell=bosl-coral-notake-share,orig-ecoregions-17pct,car-26 tier=core -->
+<!-- prov: issue=#49,#522,#528,#563 models=minimax-m2,deepseek-v4-flash,mimo-v2.6-flash,glm-5.3-flash,glm-5,qwen3,gemma,qwen3-small added=2026-11-30 cell=bosl-coral-notake-share,orig-ecoregions-17pct,car-26 tier=core -->
 
 **Always use H3 hex datasets for filtering and joining — never spatial predicates on GeoParquet.**
 When a dataset's STAC metadata lists a GeoParquet file and a `/hex/` asset, the GeoParquet is for feature attributes (names, ids, measured columns); every spatial step (overlap, containment, coverage share, area, distance) uses the `/hex/` asset. Never use `ST_Within`, `ST_Intersects`, `ST_Contains`, or similar predicates to filter or join large datasets — on these global files they run for hours, cannot be stopped, and a fast test on a few rows does not predict the full query. (Only exception: clipping line mileage to an AOI boundary — see Problem 4. It never applies to polygons, areas or distances.)
 
 If you browse the catalog and only find a GeoParquet with no hex equivalent, **say so** rather than falling back to spatial predicates. A missing hex version is a data pipeline gap (not something to work around silently).
 
-**The native-resolution hex result is authoritative.** Do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
+**This is an interactive tool; a person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
 
 ## Percent of A that is B
 <!-- prov: issue=#563 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-11-29 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar tier=core -->
