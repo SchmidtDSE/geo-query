@@ -114,9 +114,10 @@ glen-benchmark flights.
   `k8s/proxy.yaml` (prod) and `k8s/schmidtdse-proxy.yaml`. Each public Service
   selects its proxy, and the proxy finds the MCP pods through a headless
   Service. geo-workflows runs a single replica with no proxy.
-- Workers are the only query path; the memory guard is gone (#551). Releases
-  before it needed `QUERY_WORKERS=1` to turn workers on, so the manifests keep
-  that env until every deployment runs a release without the guard.
+- Workers are the only query path; the memory guard is gone (#551, v0.12.0).
+  `QUERY_WORKERS` and `MCP_QUERY_CONCURRENCY` are no longer read. A
+  multi-replica deployment needs an idle-routing proxy in front of it, or
+  queries queue behind a busy pod.
 - For benchmark load, add replicas for the flight. Scaling back afterwards is
   optional: an idle pod requests only 2Gi and 250m, which NRP never checks.
   Never shrink per-query resources to fit more queries on a pod.
