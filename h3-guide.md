@@ -9,7 +9,7 @@ If you browse the catalog and only find a GeoParquet with no hex equivalent, **s
 **The native-resolution hex result is authoritative.** Do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
 
 ## Percent of A that is B
-<!-- prov: issue=#563 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-11-28 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected tier=core -->
+<!-- prov: issue=#563 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-11-29 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar tier=core -->
 
 **Work at the native resolution of the finer layer** (its STAC says which; `h8`/`h9` columns on a res-10 asset are parent keys, not area units). Give each cell one fraction per layer (presence = 1; a `hex-weights` asset → `w1 + w2`; overlapping polygons such as WDPA → `MAX(cover_frac)`), then weight by cell area:
 
@@ -22,7 +22,19 @@ SELECT 100 * SUM(a.fa * COALESCE(b.fb, 0) * h3_cell_area(a.h10, 'km^2'))
 FROM a LEFT JOIN b USING (h10, h0);
 ```
 
-Never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN` B, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `1 − Σw` (`100 − pct`), never a `= 0` or `> 0` test. If A's native resolution is coarser than B's (res 8 or 9 against res 10), use the land-children recipe under Problem 3.
+Never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN` B, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `1 − Σw` (`100 − pct`), never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
+
+**When A is coarser than B** (A native at res 8, B at res 9 or 10): reduce B at B's native cell, then average it up to A's cell, `fb = SUM(f × h3_cell_area(<B cell>)) / h3_cell_area(<A cell>)` grouped by A's cell. Never put `MAX`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on A's coarse key: that scores a whole parent by its most-covered child.
+
+```sql
+-- A native res 8, B native res 10: B's covered area summed up to A's cell
+WITH b AS (SELECT h10, h0, MAX(<B frac or 1>) AS f FROM read_parquet('<B hex>') WHERE <B filter> GROUP BY h10, h0),
+     b_up AS (SELECT h3_cell_to_parent(h10, 8) AS h8, h0, SUM(f * h3_cell_area(h10, 'km^2')) AS b_km2 FROM b GROUP BY 1, 2),
+     a AS (SELECT h8, h0, MAX(<A frac or 1>) AS fa FROM read_parquet('<A hex>') WHERE <A filter> GROUP BY h8, h0)
+SELECT 100 * SUM(a.fa * COALESCE(u.b_km2, 0))
+           / SUM(a.fa * h3_cell_area(a.h8, 'km^2')) AS pct_a_in_b
+FROM a LEFT JOIN b_up u USING (h8, h0);
+```
 
 ## The H3 Data Model
 <!-- prov: issue=#92,#93,#549 models=unrecorded added=2026-04-21 cell=background tier=core -->
@@ -95,7 +107,7 @@ WHERE <feature filter>;
 ```
 
 ## Distance Between Hexes
-<!-- prov: issue=#168,#228,#522 models=glm-5,kimi,minimax-m2,deepseek-v4-flash added=2026-11-20 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
+<!-- prov: issue=#168,#228,#522,#563 models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus added=2026-11-29 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
 
 `h3_great_circle_distance` measures between two coordinate pairs, not cell
 indices. To get the distance between two hex cells, convert each to its center
@@ -114,7 +126,9 @@ Units: `'km'`, `'m'`, or `'rads'`.
 **Within a distance ("near", "within N km of").** Expand each feature's cells with
 `h3_grid_disk`, keep the cells whose centers are within the distance, then join on
 the cell like any overlap. A disk of k rings reaches only 1.5 × k edge lengths across
-its flat sides, so size k from 1.5 × edge, plus one ring:
+its flat sides, so size k from 1.5 × edge, plus one ring. The disk is only a candidate
+set: its corners reach √3 × k edges, past the distance, so the great-circle filter is
+required. Buffer the points, never the area layer:
 
 ```sql
 WITH pts AS (
@@ -135,13 +149,10 @@ FROM near n
 SEMI JOIN read_parquet('<area hex>') a ON a.h8 = n.h8 AND a.h0 = n.h0;
 ```
 
-For distances over ~50 km, run the same query on a coarser column (`h6`) if the
-dataset has one; the ring count grows with distance divided by edge length.
-
 ## Joining Different Resolutions
 <!-- prov: issue=#45,#312,#350,#563 models=claude-sonnet-5,glm-5.2,kimi-k3,qwen,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-11-28 cell=h8-h9-join,h3-rollup-mean-not-max-res8,h3-rollup-mean-not-max-res9,car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,tpl-almanac-co-wui-share tier=core -->
 
-**For shares and overlaps, use *Percent of A that is B* at the finer layer's native resolution.** Convert a finer layer up to a coarser column only to report a total (`SUM`) or a per-cell attribute (`AVG`) at that resolution, and never look for child columns on the coarser dataset.
+**For shares and overlaps, use *Percent of A that is B* at the finer layer's native resolution.** Convert a finer layer up to a coarser column only to report a total (`SUM`) or a per-cell attribute (`AVG`) at that resolution; a coverage fraction rolls up as the mean over the parent's child cells. Never look for child columns on the coarser dataset.
 
 ### Step 1: Check for pre-computed parent columns (preferred)
 <!-- prov: issue=#45 models=unrecorded added=2026-04-06 cell=h8-h9-join tier=core -->
@@ -178,8 +189,8 @@ JOIN dataset_b b
     ON h3_cell_to_parent(a.h8, 4) = b.h4
     AND a.h0 = b.h0  -- include h0 when both sides have it
 
--- WDPA (h8) + GFW fishing effort (h6): convert h8 → h6
-JOIN gfw ON h3_cell_to_parent(wdpa.h8, 6) = gfw.h6
+-- WDPA (h9) + GFW fishing effort (h6): convert h9 → h6
+JOIN gfw ON h3_cell_to_parent(wdpa.h9, 6) = gfw.h6
          AND wdpa.h0 = gfw.h0
 ```
 
@@ -263,33 +274,31 @@ GROUP BY sd.GEOID
 ---
 
 ### Problem 2 — Overlapping polygons (vector datasets)
-<!-- prov: issue=#3,#35,#537 models=unrecorded added=2026-05-30 cell=dominant-class,dominant-class-per-cell,bio-amazon-basin-carbon-protected,glob-carbon-iplc-unprotected-vs-pa tier=core -->
+<!-- prov: issue=#3,#35,#537,#563 models=qwen3.6-35b-a3b added=2026-11-29 cell=dominant-class,dominant-class-per-cell,bio-amazon-basin-carbon-protected,glob-carbon-iplc-unprotected-vs-pa,orig-brazil-first-protected tier=core -->
 
-Some vector datasets store one row per *feature* (e.g. each protected area). Multiple features can cover the same hex, producing duplicate `h8` values. Joining the raw hex table directly inflates downstream aggregates (two features over the same cell sum carbon twice). Deduplicate to unique `(h8, h0)` pairs first:
+Some vector datasets store one row per *feature* (e.g. each protected area). Multiple features can cover the same hex, producing duplicate `h8` values. Joining the raw hex table directly inflates downstream aggregates (two features over the same cell sum carbon twice). Reduce it to one fraction per native cell first (WDPA is native h9):
 
 ```sql
-unique_hexes AS (
-  SELECT DISTINCT h8, h0 FROM read_parquet('<STAC_HEX_PATH>')
+cover AS (
+  SELECT h9, h0, MAX(cover_frac) AS f FROM read_parquet('<STAC_HEX_PATH>') GROUP BY h9, h0
 ),
-SELECT country, SUM(carbon) as total
+SELECT country, SUM(carbon * f) as total
 FROM countries c
-JOIN unique_hexes u ON c.h8 = u.h8 AND c.h0 = u.h0
-JOIN carbon_data USING (h8, h0)
+JOIN cover u ON c.h9 = u.h9 AND c.h0 = u.h0
+JOIN carbon_data USING (h9, h0)
 GROUP BY country
 ```
 
-If the dataset has a coverage-fraction column (e.g. `cover_frac`), DISTINCT still counts every boundary cell as fully covered. Reduce each cell to one fraction first, `MAX(cover_frac)` grouped by the cell and `h0`, then weight by area as in query-optimization §8.
+A dataset with no `cover_frac` column reduces to `SELECT DISTINCT <native cell>, h0`, with fraction 1.
 
 **Validation:** Protected percentages must be ≤ 100%. If you see >100%, you're double-counting.
-
-Check the dataset's STAC description — it will note when DISTINCT is required.
 
 ---
 
 ### Problem 3 — Raster pixels (raster-derived datasets)
 <!-- prov: issue=#3,#309,#355,#367,#549 models=deepseek-v4-flash-0731,glm-5.2,kimi-k3 added=2026-08-12 cell=cwhr13-use-fractional-hex-not-mode,fractional-overlay-weight-by-cell-area,h3-presence-mean-not-promote-res8 tier=core -->
 
-Raster hex assets hold one value per cell at their native resolution. To report at a coarser resolution, GROUP BY the parent column with the reducer the STAC description names. Totals such as carbon or population are per-cell sums: use SUM, never AVG.
+Raster hex assets hold one value per cell at their native resolution. To report a total or attribute at a coarser resolution, GROUP BY the parent column with the reducer the STAC description names; for shares, use *Percent of A that is B*. Totals such as carbon or population are per-cell sums: use SUM, never AVG.
 ```sql
 -- Totals (carbon, biomass, population) → SUM; other values → the STAC reducer
 SELECT h8, h0, SUM(value) AS total
@@ -315,7 +324,7 @@ GROUP BY class;
 
 **Overlaying a feature with a partial-coverage layer — the weight is fixed by the feature's geometry, and it is the same weight at every resolution.** *(Skip unless you are intersecting one layer with another that only partly covers its cells — e.g. "what percent of each habitat class is conserved".)* Reduce the overlay layer to one coverage fraction per cell, then weight each of the feature's cells by:
 
-- **polygon or raster feature → area:** `h3_cell_area(hN, 'km^2')`. At res 8 or 9, where cells are partly ocean or border, use `land_area_km2` from the region's land-grid rollup; the res-10 land grid has no such column, so use `h3_cell_area` there.
+- **polygon or raster feature → area:** `h3_cell_area(hN, 'km^2')`, or the region land grid's `land_area_km2` where cells are partly ocean or border.
 - **line feature → length, never area:** dedup the feature's `length_*` and length-weight the fraction — see Problem 4.
 - **presence-only layer, no fraction column → the presence flag, averaged over the finer layer's cells:** presence at the finer resolution *is* the fraction.
 
@@ -358,7 +367,7 @@ LEFT JOIN read_parquet('<conserved-areas hex-weights-res8>') p USING (h8, h0);
 
 The land grid has a row for every land cell in the region, so it is both the weight and the denominator — no `h3_cell_area()` call and no separate mask.
 
-When no weights asset is published at the coarse resolution — or the finer layer carries **only presence**, no fraction column — roll the fine layer up yourself: a coarse parent's value is the **mean over its res-10 land children**, `SUM(child value) / <children per parent>` (`7` per resolution step res-10 → res-9, `49` for two res-10 → res-8). It is the same reduction whether the child value is a weight, a coverage fraction, or a 0/1 presence flag — presence at the finer resolution *is* the fraction, so average it. Reduce multiple units overlapping **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first; but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children** — that scores a whole parent as covered when a single child is, and the overstatement grows with the children per parent.
+When no weights asset is published at the coarse resolution — or the finer layer carries **only presence**, no fraction column — roll the fine layer up yourself: a coarse parent's value is the **mean over its res-10 land children**: `AVG` over the land grid's children, with a child the fine layer lacks counting as 0. It is the same reduction whether the child value is a weight, a coverage fraction, or a 0/1 presence flag — presence at the finer resolution *is* the fraction, so average it. Reduce multiple units overlapping **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first; but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children** — that scores a whole parent as covered when a single child is, and the overstatement grows with the children per parent.
 
 Averaging a res-10 presence flag over the land children of a res-8 feature:
 
