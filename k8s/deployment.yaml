@@ -4,7 +4,10 @@ metadata:
   name: duckdb-mcp
   namespace: biodiversity
 spec:
-  replicas: 6
+  # 16 = the slots duckdb-mcp-proxy routes to (server-template mcp 16 in proxy.yaml);
+  # more needs that raised too. One query per pod, so replicas are burst capacity:
+  # a glen-charts page sends ~10 queries at once. Idle pods request 250m/2Gi.
+  replicas: 16
   selector:
     matchLabels:
       app: duckdb-mcp
