@@ -847,6 +847,21 @@ class TestTileRouteMounted:
         assert via_alias == via_canonical
         assert "SQL Error" not in via_alias
 
+    def test_request_body_limit_fits_glen_charts_uploads(self):
+        """mcp's 4 MiB default rejected glen-charts' inlined area WKT (9-19 MB) with
+        413; the server raises it to 32 MiB (ca-30x30, 2026-12-01)."""
+        import server
+        if "max_request_body_size" not in server._FASTMCP_LIMITS:
+            pytest.skip("this mcp FastMCP has no max_request_body_size")
+        assert server.mcp.settings.max_request_body_size == 32 * 1024 * 1024
+
+    def test_request_body_limit_env_override(self, monkeypatch):
+        import server
+        monkeypatch.setenv("MCP_MAX_REQUEST_BODY_SIZE", "1048576")
+        assert server.max_request_body_size() == 1048576
+        monkeypatch.setenv("MCP_MAX_REQUEST_BODY_SIZE", "lots")
+        assert server.max_request_body_size() == 32 * 1024 * 1024
+
     def test_query_tool_accepts_null_optional_args(self):
         """Explicit nulls, and the strings "None"/"null"/"", for optional args are
         treated as omitted: gpt-oss sends nulls on every call and was rejected by

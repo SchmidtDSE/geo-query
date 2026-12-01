@@ -286,6 +286,7 @@ pytest --cov=. tests/
 - `MCP_AUTH_TOKEN` - a single bearer token, named `default`; older deployments use this
 - `MCP_AUTH_PUBLIC_TILES` - `true` serves `GET /tiles/...` without a token (default: off)
 - `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` - turn on DNS-rebinding protection for `/mcp`, comma-separated (see [Running on localhost](#running-on-localhost))
+- `MCP_MAX_REQUEST_BODY_SIZE` - largest MCP request body accepted, in bytes (default 32 MiB; mcp's own default of 4 MiB rejected glen-charts' uploaded areas)
 - `S3_ALLOWED_ENDPOINTS` - extra hosts accepted as the `query` tool's `s3_endpoint`, comma-separated
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one

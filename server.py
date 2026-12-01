@@ -47,10 +47,42 @@ except ValueError as e:
     print(f"💀 {e}", file=sys.stderr)
     sys.exit(1)
 
+# Largest MCP request body accepted, in bytes. mcp's default is 4 MiB, too small for
+# glen-charts, which sends an uploaded area's polygons as WKT in one query (9-19 MB
+# for large areas; its upload cap is 20 MB). MCP_MAX_REQUEST_BODY_SIZE overrides.
+# FastMCP's own FASTMCP_MAX_REQUEST_BODY_SIZE does not work: FastMCP passes its
+# keyword default to its settings explicitly, which beats the environment.
+_DEFAULT_MAX_REQUEST_BODY_SIZE = 32 * 1024 * 1024
+
+
+def max_request_body_size() -> int:
+    raw = os.environ.get("MCP_MAX_REQUEST_BODY_SIZE", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_REQUEST_BODY_SIZE
+    try:
+        value = int(raw)
+        if value <= 0:
+            raise ValueError
+        return value
+    except ValueError:
+        print(f"⚠️ MCP_MAX_REQUEST_BODY_SIZE ignored ({raw!r}); using "
+              f"{_DEFAULT_MAX_REQUEST_BODY_SIZE} bytes", file=sys.stderr)
+        return _DEFAULT_MAX_REQUEST_BODY_SIZE
+
+
+import inspect as _inspect
+# `mcp` is unpinned, so only pass the limit where this FastMCP accepts it.
+_FASTMCP_LIMITS = (
+    {"max_request_body_size": max_request_body_size()}
+    if "max_request_body_size" in _inspect.signature(FastMCP.__init__).parameters
+    else {}
+)
+
 mcp = FastMCP(
     "DuckDB-S3-Geo-Isolated",
     stateless_http=True,
     transport_security=_TRANSPORT_SECURITY,
+    **_FASTMCP_LIMITS,
 )
 
 # Report APP_VERSION in the MCP `initialize` handshake (serverInfo.version) so clients
