@@ -161,9 +161,11 @@ EXECUTABLE = {
     },
     # coarse-A branch of "percent of A that is B" (#563 qwen3.6 study, F1): B (NWI,
     #   native h10) summed to A's h8 cell by area; A = ACE BioRankSW 5 (native h8).
-    #   The car-31 shape that small models had scored by MAX-over-children.
-    "h3-guide.md:8ad94cef56": {
+    #   The car-31 shape that small models had scored by MAX-over-children; per
+    #   A group (Eco_Name) since r1130's orig-ecoregions-17pct fan-out (812).
+    "h3-guide.md:f06f3b4f55": {
         "<A hex>": ACE,
+        "<A group>": "Eco_Name",
         "<A frac or 1>": "1",
         "<A filter>": "BioRankSW = 5",
         "<B hex>": NWI,
