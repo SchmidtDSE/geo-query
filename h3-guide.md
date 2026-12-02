@@ -9,7 +9,7 @@ If you browse the catalog and only find a GeoParquet with no hex equivalent, **s
 **This is an interactive tool; a person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
 
 ## Percent of A that is B
-<!-- prov: issue=#563 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-01 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct tier=core -->
+<!-- prov: issue=#563,#589 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-02 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
 
 **Work at the native resolution of the finer layer** (its STAC says which; `h8`/`h9` columns on a res-10 asset are parent keys, not area units). Give each cell one fraction per layer (presence = 1; a `hex-weights` asset → `w1 + w2`; overlapping polygons such as WDPA → `MAX(cover_frac)`), then weight by cell area:
 
@@ -24,7 +24,7 @@ FROM a LEFT JOIN b USING (h10, h0);
 
 Never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN` B, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `1 − Σw` (`100 − pct`), never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
 
-**When A is coarser than B** (A native at res 8, B at res 9 or 10): reduce B at B's native cell, then average it up to A's cell, `fb = SUM(f × h3_cell_area(<B cell>)) / h3_cell_area(<A cell>)` grouped by A's cell. Never put `MAX`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on A's coarse key: that scores a whole parent by its most-covered child. Sum A's area from A alone, one row per A cell: never sum A's cell area after joining B's children, which counts it once per child.
+**When A is coarser than B** (A native at res 8, B at res 9 or 10): B's `cover_frac` is the share of B's own finest cell, never of the `h8` parent column in B's file. Do two steps in order: first one value per B cell (`MAX` over overlapping rows), then average it up to A's cell, `fb = SUM(f × h3_cell_area(<B cell>)) / h3_cell_area(<A cell>)` grouped by A's cell. A rolled-up fraction above 1 means the first step was skipped. Never put `MAX`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on A's coarse key: that scores a whole parent by its most-covered child. Sum A's area from A alone, one row per A cell: never sum A's cell area after joining B's children, which counts it once per child.
 
 ```sql
 -- A native res 8, B native res 10, per A group: B's covered area summed up to A's cell
@@ -108,7 +108,7 @@ WHERE <feature filter>;
 ```
 
 ## Distance Between Hexes
-<!-- prov: issue=#168,#228,#522,#563 models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus added=2026-11-29 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
+<!-- prov: issue=#168,#228,#522,#563,#589 models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus,gemma added=2026-12-02 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
 
 `h3_great_circle_distance` measures between two coordinate pairs, not cell
 indices. To get the distance between two hex cells, convert each to its center
@@ -126,10 +126,11 @@ Units: `'km'`, `'m'`, or `'rads'`.
 
 **Within a distance ("near", "within N km of").** Expand each feature's cells with
 `h3_grid_disk`, keep the cells whose centers are within the distance, then join on
-the cell like any overlap. A disk of k rings reaches only 1.5 × k edge lengths across
-its flat sides, so size k from 1.5 × edge, plus one ring. The disk is only a candidate
-set: its corners reach √3 × k edges, past the distance, so the great-circle filter is
-required. Buffer the points, never the area layer:
+the cell like any overlap. Size k as one ring per average edge length,
+`ceil(<km> / h3_get_hexagon_edge_length_avg(<res>, 'km'))`: where cells are smaller
+than average, a ring advances little more than one average edge. The disk is only a
+candidate set and elsewhere reaches well past the distance, so the great-circle filter
+is required. Buffer the points, never the area layer:
 
 ```sql
 WITH pts AS (
@@ -137,7 +138,7 @@ WITH pts AS (
 ),
 ring AS (
   SELECT fid, h8 AS src, UNNEST(h3_grid_disk(h8,
-           CAST(ceil(<km> / (1.5 * h3_get_hexagon_edge_length_avg(8, 'km'))) AS INTEGER) + 1)) AS h8
+           CAST(ceil(<km> / h3_get_hexagon_edge_length_avg(8, 'km')) AS INTEGER))) AS h8
   FROM pts
 ),
 near AS (
