@@ -575,9 +575,10 @@ def _submit_build(plan: dict, store, grantee: str = "") -> concurrent.futures.Fu
     within-process: if a job for the same output is already in flight, returns
     that future instead of starting a duplicate build.
 
-    Jobs are keyed by hash: a private store's hash includes its owner, so one
-    hash never names pyramids in two stores. `grantee` is the caller whose
-    granted sources the build may read, set only for a private store (#583)."""
+    Jobs are keyed by hash and record their output_uri. A status poll uses a
+    job only when that output_uri is the poller's own (#583): a hash alone must
+    not hand one caller another caller's private build. `grantee` is the caller
+    whose granted sources the build may read, set only for a private store."""
     h = plan["hash"]
     with _jobs_lock:
         existing = _jobs.get(h)
@@ -628,7 +629,8 @@ def _submit_build(plan: dict, store, grantee: str = "") -> concurrent.futures.Fu
                     writer_con.close()
 
         future = _build_executor.submit(_do_build)
-        _jobs[h] = {"future": future, "started_at": time.time()}
+        _jobs[h] = {"future": future, "started_at": time.time(),
+                    "output_uri": plan["output_uri"]}
         return future
 
 
@@ -974,6 +976,8 @@ def _status_check_once(hash: str, con=None, store=None):
 
     with _jobs_lock:
         job = _jobs.get(hash)
+    if job is not None and job.get("output_uri", paths["output_uri"]) != paths["output_uri"]:
+        job = None  # another store's build: not this caller's to see
 
     if job is None:
         # No local job — another pod may own this build. Consult lock.json.
