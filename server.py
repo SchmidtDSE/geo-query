@@ -1,4 +1,4 @@
-from auth import CALLER, caller_label, load_tokens, match_token
+from auth import CALLER, CALLER_TOKEN, caller_label, load_tokens, match_token
 from memstat import read_memory as _read_memory, instance_memory as _instance_memory
 import os
 import re
@@ -280,7 +280,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # -------------------------------------------------------------------------
 # 4. ISOLATION ENGINE
 # -------------------------------------------------------------------------
-from s3config import rewrite_sql_hrefs
+from s3config import granted_credentials, rewrite_sql_hrefs
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
 from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
@@ -306,12 +306,12 @@ if _TEMP_CAP:
 
 
 @contextmanager
-def get_isolated_db(s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None):
+def get_isolated_db(s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, grantee: str = ""):
     """A fresh, locked-down connection for one in-process query (queryworker.py
     holds the setup, shared with the worker processes of #551)."""
     with isolated_db(SETUP_SQL, EXTRA_EXTENSIONS, s3_key=s3_key, s3_secret=s3_secret,
                      s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region,
-                     s3_url_style=s3_url_style) as conn:
+                     s3_url_style=s3_url_style, grantee=grantee) as conn:
         yield conn
 
 # -------------------------------------------------------------------------
@@ -347,14 +347,16 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
             sql_query,
             {"s3_key": s3_key, "s3_secret": s3_secret, "s3_endpoint": s3_endpoint,
              "s3_scope": s3_scope, "s3_region": s3_region, "s3_url_style": s3_url_style},
-            time_limit=query_time_limit(), stop=stop, caller=CALLER.get())
+            time_limit=query_time_limit(), stop=stop, caller=CALLER.get(),
+            grantee=CALLER_TOKEN.get())
     # No worker: this module was imported (tests, tools) rather than run as the
     # server, which always starts one. Run the same code in-process, unlimited.
+    secrets = (s3_key, s3_secret, *granted_credentials(CALLER_TOKEN.get()))
     try:
-        with get_isolated_db(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style) as db:
-            return render_result(db.sql(sql_query), (s3_key, s3_secret))
+        with get_isolated_db(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style, grantee=CALLER_TOKEN.get()) as db:
+            return render_result(db.sql(sql_query), secrets)
     except Exception as e:
-        return error_text(e, (s3_key, s3_secret))
+        return error_text(e, secrets)
 
 query.__doc__ = f"""
 Executes optimized DuckDB SQL against S3 parquet files.
@@ -1088,9 +1090,11 @@ class _BearerAuthMiddleware(BaseHTTPMiddleware):
         if caller is None:
             return JSONResponse({"error": "Unauthorized"}, status_code=401)
         reset = CALLER.set(caller_label(caller, request.headers.get("X-Glen-App")))
+        reset_token = CALLER_TOKEN.set(caller)
         try:
             return await call_next(request)
         finally:
+            CALLER_TOKEN.reset(reset_token)
             CALLER.reset(reset)
 
 

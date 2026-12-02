@@ -17,6 +17,11 @@ from contextvars import ContextVar
 # ("public/padus"). Set by the auth middleware; read for log lines only.
 CALLER: ContextVar[str] = ContextVar("mcp_caller", default="-")
 
+# Name of the token that authorised the current request, alone; "" when auth is
+# off or the route is exempt. This, never CALLER or X-Glen-App, decides which
+# granted S3 sources a query may use (#583).
+CALLER_TOKEN: ContextVar[str] = ContextVar("mcp_caller_token", default="")
+
 # An app name as a Kubernetes label value allows: 1-63 characters, alphanumeric
 # at both ends, with "-", "_" and "." inside.
 _APP_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")

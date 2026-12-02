@@ -54,6 +54,8 @@ from s3config import (
     check_client_endpoint,
     default_s3_secret_sql,
     infer_use_ssl,
+    granted_credentials,
+    granted_secret_sql,
     source_secret_sql,
     sql_quote as _sql_quote,
 )
@@ -182,8 +184,15 @@ def prepare_connection(setup_sql: str, extra_extensions=()) -> duckdb.DuckDBPyCo
 
 
 def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None,
-                      s3_scope: str = None, s3_region: str = None, s3_url_style: str = None) -> None:
-    """Add the request's S3 secrets, then lock the connection down."""
+                      s3_scope: str = None, s3_region: str = None, s3_url_style: str = None,
+                      grantee: str = "") -> None:
+    """Add the request's S3 secrets, then lock the connection down.
+
+    `grantee` is the name of the token that authorised the request. Registry
+    sources granted to it (#583) are added here rather than in
+    prepare_connection, so the spare worker holds no caller's grants until a
+    query for that caller takes it.
+    """
     # Bring-your-own-bucket. Two symmetric cases, both routed through one
     # per-request `client_s3` secret:
     #   - credentialed: both s3_key and s3_secret given (private data).
@@ -231,6 +240,13 @@ def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoi
             conn.sql(default_s3_secret_sql())
         except Exception as e:
             print(f"⚠️ Default S3 secret setup skipped: {e}", file=sys.stderr)
+    # Registry sources granted to this caller only (#583). Scoped like every
+    # registry secret. The error is not printed: it could quote the statement.
+    for stmt in granted_secret_sql(grantee):
+        try:
+            conn.sql(stmt)
+        except Exception as e:
+            print(f"⚠️ Granted source secret skipped: {type(e).__name__}", file=sys.stderr)
     # Last: no local file access for caller SQL (NRP incident 2026-11-06).
     lock_down(conn)
 
@@ -238,13 +254,15 @@ def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoi
 @contextmanager
 def isolated_db(setup_sql: str, extra_extensions=(),
                 s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None,
-                s3_scope: str = None, s3_region: str = None, s3_url_style: str = None):
+                s3_scope: str = None, s3_region: str = None, s3_url_style: str = None,
+                grantee: str = ""):
     """A fresh, locked-down connection for one query, closed afterwards."""
     check_credential_pair(s3_key, s3_secret)
     conn = prepare_connection(setup_sql, extra_extensions)
     try:
         finish_connection(conn, s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
-                          s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style)
+                          s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
+                          grantee=grantee)
         yield conn
     finally:
         conn.close()
@@ -388,10 +406,11 @@ def _worker_main() -> None:
         os._exit(0)
     req = json.loads(line)
     s3 = req.get("s3") or {}
-    secrets = (s3.get("s3_key"), s3.get("s3_secret"))
+    grantee = req.get("grantee") or ""
+    secrets = (s3.get("s3_key"), s3.get("s3_secret"), *granted_credentials(grantee))
     try:
         check_credential_pair(s3.get("s3_key"), s3.get("s3_secret"))
-        finish_connection(conn, **s3)
+        finish_connection(conn, grantee=grantee, **s3)
         text = render_result(conn.sql(req["sql"]), secrets)
     except Exception as e:
         text = error_text(e, secrets)
@@ -547,12 +566,16 @@ class WarmWorker:
             return [w.proc.pid for w in self._running]
 
     def run(self, sql: str, s3: dict | None = None, time_limit: float | None = None,
-            stop: threading.Event | None = None, caller: str = "") -> str:
-        """Run one query in a worker and return the text for the model."""
+            stop: threading.Event | None = None, caller: str = "", grantee: str = "") -> str:
+        """Run one query in a worker and return the text for the model.
+
+        `caller` is the log label; `grantee` is the token name whose granted
+        sources the worker may use (#583)."""
         w = self._take()
         with self._lock:
             self._running.add(w)
-        req = json.dumps({"sql": sql, "s3": {k: v for k, v in (s3 or {}).items() if v}}) + "\n"
+        req = json.dumps({"sql": sql, "s3": {k: v for k, v in (s3 or {}).items() if v},
+                          "grantee": grantee}) + "\n"
         try:
             w.proc.stdin.write(req.encode())
             w.proc.stdin.flush()

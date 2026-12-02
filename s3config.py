@@ -17,6 +17,11 @@ https→s3 rewrite of caller SQL) and the tile subsystem
     secret               when set, a prefix-scoped DuckDB secret is created on
                          every connection: {endpoint, scope, region?, url_style?,
                          use_ssl?, key_id?, secret?}
+    callers              optional list of token names (#583). The secret then
+                         goes only on query connections for those callers, and
+                         never on the shared tile connections; it must have a
+                         scope. Without `callers`, every connection gets the
+                         secret.
   Built-ins cover the NRP Ceph endpoint (rewrite only; no secret of its own —
   its paths route via the default `s3` secret) and the
   anonymous source.coop mirror (gateway rewrite + scoped `source_coop` secret).
@@ -221,34 +226,105 @@ def _secret_identifier(name: str) -> str:
     return ident if not ident[:1].isdigit() else f"s_{ident}"
 
 
-def source_secret_sql() -> list[str]:
-    """CREATE SECRET statements for every registry source that declares one.
+def granted_callers(src: dict) -> list[str] | None:
+    """The token names a registry entry is granted to, or None for every caller.
+
+    An entry without `callers` is for every connection, as before #583. A
+    `callers` that is not a list of names grants nobody: a typo must not open
+    a private bucket to every caller (a bare string would otherwise match by
+    substring).
+    """
+    if "callers" not in src:
+        return None
+    callers = src["callers"]
+    if isinstance(callers, list) and all(isinstance(c, str) and c for c in callers):
+        return callers
+    print(f"⚠️ S3_SOURCES entry {src.get('name')!r}: `callers` must be a list of "
+          f"token names; it is granted to nobody", file=sys.stderr)
+    return []
+
+
+def _secret_stmt(src: dict) -> str | None:
+    """The CREATE SECRET statement for one registry entry, or None if it has none.
 
     All values are quote-escaped; USE_SSL is inferred from the endpoint unless
-    the entry says otherwise. Run on every DuckDB connection (query and tiles)
-    so scoped routing is identical everywhere.
+    the entry says otherwise.
+    """
+    sec = src.get("secret")
+    if not sec or not sec.get("endpoint"):
+        return None
+    use_ssl = str(sec.get("use_ssl", infer_use_ssl(sec["endpoint"]))).strip().lower()
+    parts = [
+        "TYPE S3",
+        f"KEY_ID '{sql_quote(sec.get('key_id', ''))}'",
+        f"SECRET '{sql_quote(sec.get('secret', ''))}'",
+        f"ENDPOINT '{sql_quote(sec['endpoint'])}'",
+        f"URL_STYLE '{sql_quote(sec.get('url_style', 'path'))}'",
+        f"USE_SSL '{sql_quote(use_ssl)}'",
+    ]
+    if sec.get("region"):
+        parts.append(f"REGION '{sql_quote(sec['region'])}'")
+    if sec.get("scope"):
+        parts.append(f"SCOPE '{sql_quote(sec['scope'])}'")
+    return (
+        f"CREATE OR REPLACE SECRET {_secret_identifier(src['name'])} ("
+        + ", ".join(parts)
+        + ")"
+    )
+
+
+def source_secret_sql() -> list[str]:
+    """CREATE SECRET statements for the registry sources granted to every caller.
+
+    Run on every DuckDB connection (query workers, tiles, markers) so scoped
+    routing is identical everywhere. Entries with `callers` are left out: they
+    go only on a query connection for one of those callers (granted_secret_sql).
+    Shared connections, which serve every caller and write public tiles, never
+    hold them.
     """
     stmts = []
     for src in get_sources():
-        sec = src.get("secret")
-        if not sec or not sec.get("endpoint"):
-            continue
-        use_ssl = str(sec.get("use_ssl", infer_use_ssl(sec["endpoint"]))).strip().lower()
-        parts = [
-            "TYPE S3",
-            f"KEY_ID '{sql_quote(sec.get('key_id', ''))}'",
-            f"SECRET '{sql_quote(sec.get('secret', ''))}'",
-            f"ENDPOINT '{sql_quote(sec['endpoint'])}'",
-            f"URL_STYLE '{sql_quote(sec.get('url_style', 'path'))}'",
-            f"USE_SSL '{sql_quote(use_ssl)}'",
-        ]
-        if sec.get("region"):
-            parts.append(f"REGION '{sql_quote(sec['region'])}'")
-        if sec.get("scope"):
-            parts.append(f"SCOPE '{sql_quote(sec['scope'])}'")
-        stmts.append(
-            f"CREATE OR REPLACE SECRET {_secret_identifier(src['name'])} ("
-            + ", ".join(parts)
-            + ")"
-        )
+        if granted_callers(src) is None:
+            stmt = _secret_stmt(src)
+            if stmt:
+                stmts.append(stmt)
     return stmts
+
+
+def granted_secret_sql(caller: str) -> list[str]:
+    """CREATE SECRET statements for the registry sources granted to `caller`,
+    the name of the bearer token that authorised the request (#583).
+
+    Empty for an empty caller (auth off, or an exempt route).
+    """
+    if not caller:
+        return []
+    stmts = []
+    for src in get_sources():
+        callers = granted_callers(src)
+        if callers is not None and caller in callers:
+            if not (src.get("secret") or {}).get("scope"):
+                # Unscoped, it would compete with the default `s3` secret for
+                # every path, a tie DuckDB breaks arbitrarily (#271).
+                print(f"⚠️ S3_SOURCES entry {src.get('name')!r} has `callers` but no "
+                      f"secret.scope; it is not granted", file=sys.stderr)
+                continue
+            stmt = _secret_stmt(src)
+            if stmt:
+                stmts.append(stmt)
+    return stmts
+
+
+def granted_credentials(caller: str) -> tuple[str, ...]:
+    """Key IDs and secrets of the registry sources granted to `caller`, for
+    redaction: an S3 error can repeat the key ID, and that text reaches the
+    model (#583)."""
+    if not caller:
+        return ()
+    values = []
+    for src in get_sources():
+        callers = granted_callers(src)
+        if callers is not None and caller in callers:
+            sec = src.get("secret") or {}
+            values += [sec.get("key_id") or "", sec.get("secret") or ""]
+    return tuple(v for v in values if v)
