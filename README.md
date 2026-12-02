@@ -343,6 +343,21 @@ With a write key set, a tile build uses two connections. One runs the caller's S
 
 Rather than maintaining a forked server deployment per app, private geo-agent apps can share the public MCP server endpoint, with a server-side proxy adding their credentials to each call. This reduces idle deployments and ensures all apps benefit from server improvements automatically. Like every app, they still need a bearer token for the endpoint, held server-side (see [Authentication](#authentication)).
 
+A shared server can also hold an app's key itself and grant it to that app's token by name (#583). The key then never travels in a request. Add `callers` to the app's `S3_SOURCES` entry, with the names of the tokens that may use it:
+
+```json
+{"name": "app_a_private", "callers": ["app-a"],
+ "secret": {"endpoint": "s3.example.org", "scope": "s3://app-a-private",
+            "key_id": "...", "secret": "..."}}
+```
+
+- The secret goes only on `query` connections authorised by one of those tokens. Other callers' reads of the scope fall back to the default `s3` secret. The `X-Glen-App` header plays no part.
+- A granted entry must have a `scope`. An entry whose `callers` is not a list of token names is granted to nobody.
+- Tile serving, tile builds and build markers run on shared connections that never hold a granted secret. So `register_hex_tiles` cannot read a granted bucket, and private data cannot reach the public tile bucket. An app that needs hex tiles of private data still needs its own replica, as above.
+- Deleting the app's token file revokes the grant, because no request then carries that name.
+
+The trade-off: one server process holds every granted key. Caller SQL cannot read the process's environment or other connections' secrets, because every connection is locked down (see [Local file access and DuckDB settings](#local-file-access-and-duckdb-settings)). But a DuckDB escape on a shared server would expose every app's buckets, not just one. Where that matters, run one server per app.
+
 ## Security
 
 - **Stateless Design**: No persistent database or user data
