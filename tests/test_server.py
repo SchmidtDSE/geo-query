@@ -1388,12 +1388,12 @@ class TestMarkerReadsUncached:
             assert con.sql(f"SELECT current_setting('{name}')").fetchall()[0][0] is False, name
 
     def _spy(self, monkeypatch, module):
-        from tiles.db import marker_connection
+        from tiles.db import store_marker_connection
         calls = []
-        def spy():
+        def spy(store):
             calls.append(1)
-            return marker_connection()
-        monkeypatch.setattr(module, "marker_connection", spy)
+            return store_marker_connection(store)
+        monkeypatch.setattr(module, "store_marker_connection", spy)
         return calls
 
     def test_status_reads_markers_uncached(self, isolated_jobs, monkeypatch):
@@ -1785,3 +1785,47 @@ class TestQueryErrors:
     def test_errors_are_plain_sql_errors(self):
         import server
         assert server.query("SELEC 1").startswith("SQL Error:")
+
+
+class TestPrivateTileStores:
+    """register_hex_tiles and get_hex_tile_status for a caller granted private
+    sources (#583): its tiles go to its own store, never the public one."""
+
+    GRANT = {"name": "app_a_private", "callers": ["app-a"],
+             "secret": {"endpoint": "s3.example.org", "scope": "s3://app-a-private"}}
+    SQL = "SELECT h3_latlng_to_cell(37.8, -122.3, 5) AS h5, 2.0 AS val"
+
+    @staticmethod
+    def _as(caller, fn, *args, **kwargs):
+        from auth import CALLER_TOKEN
+        reset = CALLER_TOKEN.set(caller)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            CALLER_TOKEN.reset(reset)
+
+    def test_granted_caller_without_a_store_is_refused(self, isolated_jobs, monkeypatch):
+        import json, server
+        monkeypatch.setenv("S3_SOURCES", json.dumps([self.GRANT]))
+        monkeypatch.delenv("TILE_STORES", raising=False)
+        result = self._as("app-a", server.register_hex_tiles, sql=self.SQL, agg="AVG")
+        assert result["status"] == "failed"
+        assert "TILE_STORES" in result["error"]
+        assert not server._jobs
+
+    def test_granted_caller_builds_into_its_store(self, isolated_jobs, monkeypatch, tmp_path):
+        import json, server
+        private = tmp_path / "private"
+        private.mkdir()
+        monkeypatch.setenv("S3_SOURCES", json.dumps([self.GRANT]))
+        monkeypatch.setenv("TILE_STORES", json.dumps({"app-a": {"base": str(private)}}))
+        monkeypatch.setattr(server, "_BUILD_INLINE_WAIT_SECONDS", 30.0)
+        result = self._as("app-a", server.register_hex_tiles, sql=self.SQL, agg="AVG")
+        assert result["status"] == "done"
+        assert "/tiles/hex-app-a/" in result["tile_url_template"]
+        h = result["hash"]
+        assert (private / "hex" / h / "metadata.json").exists()
+        assert not (tmp_path / "tiles" / "hex" / h).exists()
+        assert self._as("app-a", server.get_hex_tile_status, hash=h)["status"] == "done"
+        # Another caller polls its own (public) store and finds nothing.
+        assert self._as("app-b", server.get_hex_tile_status, hash=h)["status"] == "unknown"

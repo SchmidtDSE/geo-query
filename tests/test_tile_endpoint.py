@@ -361,10 +361,10 @@ class TestServeMetadata:
     def test_live_build_returns_202_running(self, app_with_tiles, local_bucket, monkeypatch):
         import time
         import tiles.endpoint as endpoint
-        from tiles.db import marker_connection
+        from tiles.db import store_marker_connection
         calls = []
-        monkeypatch.setattr(endpoint, "marker_connection",
-                            lambda: calls.append(1) or marker_connection())
+        monkeypatch.setattr(endpoint, "store_marker_connection",
+                            lambda store: calls.append(1) or store_marker_connection(store))
         self._lock(app_with_tiles, local_bucket, started_at=time.time() - 3)
         r = TestClient(app_with_tiles).get(f"/tiles/hex/{self.BUILDING}/metadata.json")
         assert r.status_code == 202

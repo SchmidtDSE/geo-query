@@ -470,7 +470,13 @@ import concurrent.futures
 import threading
 import time
 from tiles.endpoint import serve_metadata, serve_tile
-from tiles.db import build_tile_connection, build_tile_writer_connection, marker_connection, split_tile_writes
+from tiles.db import (
+    build_tile_connection,
+    split_tile_writes,
+    store_marker_connection,
+    store_writer_connection,
+)
+from tiles.store import TileStoreError, public_store, store_for_caller
 from tiles.pyramid import (
     MVT_LAYER_NAME,
     _public_base_url,
@@ -536,7 +542,7 @@ _jobs_lock = threading.Lock()
 _jobs: dict = {}
 
 
-def _start_lock_heartbeat(output_uri: str):
+def _start_lock_heartbeat(output_uri: str, store=None):
     """Spawn a daemon thread that refreshes lock.json's heartbeat every
     _LOCK_HEARTBEAT_SECONDS until stopped, so a long (thread-capped) build never
     looks stale to status polls. Uses its own tiny connection — the build's
@@ -546,7 +552,7 @@ def _start_lock_heartbeat(output_uri: str):
     stops the heartbeat, letting the lock age out within _LOCK_STALE_SECONDS)."""
     stop = threading.Event()
     # Writes the tile bucket, so it is a writer connection (no caller SQL).
-    hb_con = build_tile_writer_connection(threads=1)
+    hb_con = store_writer_connection(store or public_store(), threads=1)
     existing = read_lock(hb_con, output_uri)
     started_at = (existing or {}).get("started_at")
 
@@ -564,10 +570,14 @@ def _start_lock_heartbeat(output_uri: str):
     return stop.set
 
 
-def _submit_build(plan: dict) -> concurrent.futures.Future:
+def _submit_build(plan: dict, store, grantee: str = "") -> concurrent.futures.Future:
     """Submit (or join) a background pyramid build for this plan. Dedups
-    within-process: if a job for the same hash is already in flight, returns
-    that future instead of starting a duplicate build."""
+    within-process: if a job for the same output is already in flight, returns
+    that future instead of starting a duplicate build.
+
+    Jobs are keyed by hash: a private store's hash includes its owner, so one
+    hash never names pyramids in two stores. `grantee` is the caller whose
+    granted sources the build may read, set only for a private store (#583)."""
     h = plan["hash"]
     with _jobs_lock:
         existing = _jobs.get(h)
@@ -578,33 +588,38 @@ def _submit_build(plan: dict) -> concurrent.futures.Future:
             # build_con runs the caller's SQL. With a tile write key configured
             # (split_tile_writes) it holds read credentials only, and writer_con,
             # which never runs caller SQL, writes the pyramid and its markers.
-            build_con = build_tile_connection(threads=_BUILD_THREADS)
+            # A private store is always split: its key never meets caller SQL.
+            build_con = build_tile_connection(threads=_BUILD_THREADS, grantee=grantee)
             writer_con = (
-                build_tile_writer_connection(threads=_BUILD_THREADS)
-                if split_tile_writes() else None
+                store_writer_connection(store, threads=_BUILD_THREADS)
+                if store.private or split_tile_writes() else None
             )
             print(f"[tile-build] hash={h} START pod={_POD_ID} threads={_BUILD_THREADS}"
                   f" split_writes={writer_con is not None}",
                   file=sys.stderr)
             t0 = time.perf_counter()
-            stop_heartbeat = _start_lock_heartbeat(plan["output_uri"])
+            stop_heartbeat = _start_lock_heartbeat(plan["output_uri"], store)
             try:
                 if writer_con is None:
                     return build_hex_tiles(build_con, plan)
                 return build_hex_tiles(build_con, plan, writer_con=writer_con)
             except Exception as exc:
+                # An S3 error can repeat a key ID; this text reaches the model.
+                msg = redact_credentials(str(exc), (*store.credentials(), *granted_credentials(grantee)))
                 print(
                     f"[tile-build] hash={h} FAILED after "
-                    f"{time.perf_counter() - t0:.1f}s: {exc}",
+                    f"{time.perf_counter() - t0:.1f}s: {msg}",
                     file=sys.stderr,
                 )
                 # Persist failure so other pods (and this pod after _jobs
                 # eviction) can return status=failed instead of "unknown".
                 try:
-                    write_failed(writer_con or build_con, plan["output_uri"], error=str(exc))
+                    write_failed(writer_con or build_con, plan["output_uri"], error=msg)
                 except Exception:
                     # Marker write failed (S3 blip); preserve original raise.
                     pass
+                if msg != str(exc):
+                    raise RuntimeError(msg) from None
                 raise
             finally:
                 stop_heartbeat()
@@ -760,17 +775,26 @@ def register_hex_tiles(
     # Published https paths from any STAC client run as-is (#528). Before the
     # cache key is taken, so the https and s3:// forms share one pyramid.
     sql, _ = rewrite_sql_hrefs(sql)
+    # Where this caller's tiles go (#583). A caller granted private sources
+    # writes only to its own store, and one without a store is refused here.
+    try:
+        store = store_for_caller(CALLER_TOKEN.get())
+    except TileStoreError as e:
+        return {"status": "failed", "error": str(e)}
+    grantee = CALLER_TOKEN.get() if store.private else ""
     # A fresh connection per call, closed on return (#519). The probes run the
     # caller's SQL (the finest_res probe runs its whole aggregation). They used to
     # run on the pod-lifetime tile connection, and a long-lived DuckDB instance
     # keeps memory after a heavy query; an idle replica held 70 GiB and the
     # memory guard kept it out of rotation for hours. A closed instance gives its
     # memory back, and this one gets its own memory_limit and spill directory.
-    read_con = build_tile_connection()
+    read_con = build_tile_connection(grantee=grantee)
     try:
         plan = prepare_hex_tiles(
             con=read_con, sql=sql, agg=agg,
             finest_res=finest_res, min_res=min_res, zoom_offset=zoom_offset,
+            store=store,
+            meta_con=store_marker_connection(store).cursor() if store.private else None,
         )
         if plan["cached"] is not None:
             result = cached_result_dict(plan, plan["cached"])
@@ -779,7 +803,7 @@ def register_hex_tiles(
 
         # Markers are read uncached: the tile connection would keep returning
         # the first copy it read of a lock another pod keeps rewriting.
-        marker_con = marker_connection().cursor()
+        marker_con = store_marker_connection(store).cursor()
         failed = read_failed(marker_con, plan["output_uri"])
         if failed is not None:
             return {
@@ -800,10 +824,10 @@ def register_hex_tiles(
             }
 
         try:
-            if split_tile_writes():
+            if store.private or split_tile_writes():
                 # read_con runs caller SQL and holds no write key; a short-lived
                 # writer connection takes the lock.
-                lock_con = build_tile_writer_connection(threads=1)
+                lock_con = store_writer_connection(store, threads=1)
                 try:
                     write_lock(lock_con, plan["output_uri"], pod_id=_POD_ID)
                 finally:
@@ -815,7 +839,7 @@ def register_hex_tiles(
             # build elsewhere — see spec "Race we knowingly accept".
             pass
 
-        future = _submit_build(plan)
+        future = _submit_build(plan, store, grantee)
         try:
             result = future.result(timeout=_BUILD_INLINE_WAIT_SECONDS)
             result["status"] = "done"
@@ -928,15 +952,16 @@ def _done_response(base: dict, meta: dict) -> dict:
     return result
 
 
-def _status_check_once(hash: str, con=None):
+def _status_check_once(hash: str, con=None, store=None):
     """One non-blocking status probe. Returns (kind, payload) where kind is
     "done" | "failed" | "running" | "unknown" and payload is the response dict.
     "running" means the caller should keep waiting (a local build is in flight,
     or another pod holds a fresh lock); the others are terminal for this poll.
     No sleeping here — the looping/waiting lives in the callers."""
+    store = store or store_for_caller(CALLER_TOKEN.get())
     if con is None:
-        con = marker_connection().cursor()
-    paths = tile_paths_for_hash(hash)
+        con = store_marker_connection(store).cursor()
+    paths = tile_paths_for_hash(hash, store)
     base = {"hash": hash, "tile_url_template": paths["tile_url_template"]}
 
     cached = read_existing_metadata(con, paths["output_uri"])
@@ -1011,10 +1036,14 @@ def get_hex_tile_status(
     # Sync core, kept for direct unit testing. Loops over the one-shot check
     # with time.sleep; the served tool is the async wrapper below.
     wait_seconds = max(0, min(int(wait_seconds or 0), _STATUS_POLL_MAX_WAIT_SECONDS))
-    con = marker_connection().cursor()  # markers change between polls; read uncached
+    try:
+        store = store_for_caller(CALLER_TOKEN.get())
+    except TileStoreError as e:
+        return {"hash": hash, "status": "failed", "error": str(e)}
+    con = store_marker_connection(store).cursor()  # markers change between polls; read uncached
     deadline = time.time() + wait_seconds
     while True:
-        kind, payload = _status_check_once(hash, con)
+        kind, payload = _status_check_once(hash, con, store)
         if kind != "running" or time.time() >= deadline:
             return _apply_render_opts(payload, color_scale, layer_style)
         time.sleep(min(2.0, max(0.1, deadline - time.time())))
@@ -1028,10 +1057,14 @@ async def _get_hex_tile_status_tool(
     # every other request for up to 60s per poll — #176), and each one-shot
     # S3 check is offloaded to a worker thread.
     wait_seconds = max(0, min(int(wait_seconds or 0), _STATUS_POLL_MAX_WAIT_SECONDS))
-    con = marker_connection().cursor()  # markers change between polls; read uncached
+    try:
+        store = store_for_caller(CALLER_TOKEN.get())
+    except TileStoreError as e:
+        return {"hash": hash, "status": "failed", "error": str(e)}
+    con = store_marker_connection(store).cursor()  # markers change between polls; read uncached
     deadline = time.time() + wait_seconds
     while True:
-        kind, payload = await anyio.to_thread.run_sync(_status_check_once, hash, con)
+        kind, payload = await anyio.to_thread.run_sync(_status_check_once, hash, con, store)
         if kind != "running" or time.time() >= deadline:
             return _apply_render_opts(payload, color_scale, layer_style)
         await anyio.sleep(min(2.0, max(0.1, deadline - time.time())))
@@ -1082,10 +1115,18 @@ class _BearerAuthMiddleware(BaseHTTPMiddleware):
         # /version is deliberately public too (version discovery is the whole point).
         if request.url.path in ("/healthz", "/readyz", "/version"):
             return await call_next(request)
-        if _PUBLIC_TILES and request.method == "GET" and request.url.path.startswith("/tiles/"):
-            return await call_next(request)
         auth = request.headers.get("Authorization", "")
         supplied = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+        if _PUBLIC_TILES and request.method == "GET" and request.url.path.startswith("/tiles/"):
+            # Public tiles need no token, but a private store's tiles (#583) are
+            # served only to their owner, so a request that carries a valid
+            # token is still identified. A missing or wrong one reads as anonymous.
+            caller = match_token(supplied, _auth_tokens())
+            reset_token = CALLER_TOKEN.set(caller or "")
+            try:
+                return await call_next(request)
+            finally:
+                CALLER_TOKEN.reset(reset_token)
         caller = match_token(supplied, _auth_tokens())
         if caller is None:
             return JSONResponse({"error": "Unauthorized"}, status_code=401)

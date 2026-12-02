@@ -10,7 +10,7 @@ import threading
 
 import duckdb
 
-from s3config import default_endpoint, default_s3_secret_sql, infer_use_ssl, source_secret_sql, sql_quote
+from s3config import default_endpoint, default_s3_secret_sql, granted_secret_sql, infer_use_ssl, source_secret_sql, sql_quote
 from dbconfig import connect_config, disable_persistent_secrets_sql, lock_down, memory_limit_sql, spill_sql
 
 
@@ -115,7 +115,7 @@ def _base_tile_connection(threads: int | None) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def build_tile_connection(threads: int | None = None) -> duckdb.DuckDBPyConnection:
+def build_tile_connection(threads: int | None = None, grantee: str = "") -> duckdb.DuckDBPyConnection:
     """A connection that may run caller SQL: tile serving, the prepare-phase
     probes and the source side of a pyramid build.
 
@@ -123,6 +123,10 @@ def build_tile_connection(threads: int | None = None) -> duckdb.DuckDBPyConnecti
     registry sources). With split_tile_writes() it never holds the tile write
     key; otherwise it also writes the tiles, anonymously or with whatever the
     registry grants, as it always has.
+
+    `grantee` adds the registry sources granted to that token name (#583). Pass
+    it only for a build that writes to that caller's private tile store, and
+    never for a connection shared between callers.
     """
     con = _base_tile_connection(threads)
     # S3 access: the deployment default endpoint (S3_DEFAULT_ENDPOINT, same env
@@ -134,6 +138,8 @@ def build_tile_connection(threads: int | None = None) -> duckdb.DuckDBPyConnecti
     # register_hex_tiles SQL over e.g. source.coop mirror paths routes correctly
     # here too (previously only the query connections had the mirror secret).
     for stmt in source_secret_sql():
+        con.sql(stmt)
+    for stmt in granted_secret_sql(grantee):
         con.sql(stmt)
     # Last: register_hex_tiles runs caller SQL here too, so no local file access
     # (NRP incident 2026-11-06). A local TILE_BUCKET_BASE (tests) stays reachable
@@ -197,3 +203,70 @@ def marker_connection() -> duckdb.DuckDBPyConnection:
             lock_down(con, extra_dirs=(tile_bucket_base(),))
             _marker_con, _marker_con_base = con, tile_bucket_base()
         return _marker_con
+
+
+# ---------------------------------------------------------------------------
+# Private tile stores (#583, tiles/store.py)
+# ---------------------------------------------------------------------------
+# A private store's key is held only by connections that never run caller SQL:
+# the writer, the marker reader and the tile server. The build's source side is
+# build_tile_connection(grantee=...), which holds the caller's grants and no
+# store key.
+
+def _store_connection(store, threads: int | None = None) -> duckdb.DuckDBPyConnection:
+    con = _base_tile_connection(threads)
+    stmt = store.secret_sql()
+    if stmt:
+        con.sql(stmt)
+    lock_down(con, extra_dirs=(store.base,))
+    return con
+
+
+def store_writer_connection(store, threads: int | None = None) -> duckdb.DuckDBPyConnection:
+    """A connection that writes `store`. It must never run caller SQL.
+
+    For the public store this is build_tile_writer_connection(), unchanged.
+    """
+    if not store.private:
+        return build_tile_writer_connection(threads)
+    return _store_connection(store, threads)
+
+
+_store_cons: dict = {}
+_store_cons_lock = threading.Lock()
+
+
+def store_serve_connection(store) -> duckdb.DuckDBPyConnection:
+    """The long-lived connection that serves a private store's tiles and
+    metadata. It holds only that store's key and never runs caller SQL. Use a
+    cursor per request."""
+    key = ("serve", store)
+    with _store_cons_lock:
+        con = _store_cons.get(key)
+        if con is None:
+            con = _store_connection(store)
+            _store_cons[key] = con
+        return con
+
+
+def store_marker_connection(store) -> duckdb.DuckDBPyConnection:
+    """The connection that reads a store's build markers, uncached (see
+    marker_connection). For the public store this is marker_connection()."""
+    if not store.private:
+        return marker_connection()
+    key = ("marker", store)
+    with _store_cons_lock:
+        con = _store_cons.get(key)
+        if con is None:
+            con = duckdb.connect(":memory:", config=connect_config(1))
+            con.sql(disable_persistent_secrets_sql())
+            con.sql("LOAD httpfs")
+            con.sql("SET enable_external_file_cache=false")
+            con.sql("SET enable_http_metadata_cache=false")
+            con.sql("SET enable_object_cache=false")
+            stmt = store.secret_sql()
+            if stmt:
+                con.sql(stmt)
+            lock_down(con, extra_dirs=(store.base,))
+            _store_cons[key] = con
+        return con

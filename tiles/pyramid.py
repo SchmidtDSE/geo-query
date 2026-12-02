@@ -17,6 +17,7 @@ import duckdb
 
 from dbconfig import first_row
 
+from tiles.store import _public_base_url, public_store  # noqa: F401 (server.py imports _public_base_url from here)
 from tiles.tile_math import content_hash
 
 # DuckDB's ST_AsMVT emits a single layer named "layer" (see probe in
@@ -235,8 +236,6 @@ def source_fingerprint(con, sql: str) -> str:
     return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()
 
 
-def _public_base_url() -> str:
-    return os.environ.get("MCP_PUBLIC_BASE_URL", "https://duckdb-mcp.nrp-nautilus.io").rstrip("/")
 
 
 
@@ -512,11 +511,13 @@ def read_failed(con: duckdb.DuckDBPyConnection, output_uri: str):
     return _read_json_marker(con, f"{output_uri}failed.json")
 
 
-def tile_paths_for_hash(h: str) -> dict:
-    """Return {output_uri, tile_url_template} for a content hash."""
+def tile_paths_for_hash(h: str, store=None) -> dict:
+    """Return {output_uri, tile_url_template} for a content hash in `store`
+    (the public store by default)."""
+    store = store or public_store()
     return {
-        "output_uri": f"{_bucket_base()}/hex/{h}/",
-        "tile_url_template": f"{_public_base_url()}/tiles/hex/{h}/{{z}}/{{x}}/{{y}}.pbf",
+        "output_uri": store.output_uri(h),
+        "tile_url_template": store.tile_url_template(h),
     }
 
 
@@ -554,9 +555,17 @@ def prepare_hex_tiles(
     min_res: int = 2,
     agg: str = "AVG",
     zoom_offset: int = 2,
+    store=None,
+    meta_con: duckdb.DuckDBPyConnection | None = None,
 ) -> dict:
     """Inspect user SQL, resolve finest_res, compute the content hash, and
     check the S3 cache. Fast — no COPY runs here.
+
+    `store` is where the pyramid goes (tiles/store.py; the public store by
+    default). A private store's pyramids are keyed by their owner as well, so
+    two callers never share one. `meta_con` reads the cached metadata; pass a
+    connection holding the store's key when `con` (which runs caller SQL) has
+    none.
 
     The connection must have httpfs, spatial, and h3 extensions loaded.
 
@@ -610,12 +619,16 @@ def prepare_hex_tiles(
                 "(or use agg='COUNT')"
             )
 
+    store = store or public_store()
+    sources = source_fingerprint(con, sql)
+    if store.private:
+        sources = f"{sources}\nowner={store.owner}"
     h = content_hash(sql=sql, finest_res=finest_res, min_res=min_res, agg=agg,
-                     zoom_offset=zoom_offset, sources=source_fingerprint(con, sql))
-    paths = tile_paths_for_hash(h)
+                     zoom_offset=zoom_offset, sources=sources)
+    paths = tile_paths_for_hash(h, store)
     output_uri = paths["output_uri"]
 
-    cached = _read_existing_metadata(con, output_uri)
+    cached = _read_existing_metadata(meta_con or con, output_uri)
     if cached is not None and not ("bounds" in cached and "feature_count_finest" in cached):
         cached = None  # metadata.json is malformed — treat as miss, will rebuild.
 
