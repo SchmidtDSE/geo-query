@@ -9,7 +9,7 @@ If you browse the catalog and only find a GeoParquet with no hex equivalent, **s
 **This is an interactive tool; a person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
 
 ## Percent of A that is B
-<!-- prov: issue=#563,#PRNUM models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-02 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
+<!-- prov: issue=#563,#589 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-02 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
 
 **Work at the native resolution of the finer layer** (its STAC says which; `h8`/`h9` columns on a res-10 asset are parent keys, not area units). Give each cell one fraction per layer (presence = 1; a `hex-weights` asset → `w1 + w2`; overlapping polygons such as WDPA → `MAX(cover_frac)`), then weight by cell area:
 
@@ -108,7 +108,7 @@ WHERE <feature filter>;
 ```
 
 ## Distance Between Hexes
-<!-- prov: issue=#168,#228,#522,#563,#PRNUM models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus,gemma added=2026-12-02 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
+<!-- prov: issue=#168,#228,#522,#563,#589 models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus,gemma added=2026-12-02 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
 
 `h3_great_circle_distance` measures between two coordinate pairs, not cell
 indices. To get the distance between two hex cells, convert each to its center
