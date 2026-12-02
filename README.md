@@ -351,6 +351,7 @@ A shared server can also hold an app's key itself and grant it to that app's tok
             "key_id": "...", "secret": "..."}}
 ```
 
+- Keep a private entry out of public manifests: put it in `S3_SOURCES_PRIVATE`, which has the same format, is merged after `S3_SOURCES`, and is meant to be set from a Secret. Its bucket, host and key then appear nowhere in the repository.
 - The secret goes only on `query` connections authorised by one of those tokens. Other callers' reads of the scope fall back to the default `s3` secret. The `X-Glen-App` header plays no part.
 - A granted entry must have a `scope`. An entry whose `callers` is not a list of token names is granted to nobody.
 - Hex tiles of a granted caller go to that caller's own private tile store, never to the public tile bucket. Configure one per caller in `TILE_STORES`, a JSON object keyed by token name:

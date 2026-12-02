@@ -181,3 +181,29 @@ class TestRewriteSqlHrefs:
         )
         out, n = s3config.rewrite_sql_hrefs("FROM 'https://minio.example.edu/b/k.parquet'")
         assert (out, n) == ("FROM 's3://b/k.parquet'", 1)
+
+
+class TestPrivateSourcesEnv:
+    """S3_SOURCES_PRIVATE: the same format, set from a Secret (#583)."""
+
+    def test_merged_after_s3_sources(self, monkeypatch):
+        monkeypatch.setenv("S3_SOURCES", '[{"name": "pub", "https_prefix": "https://a/", "s3_prefix": "s3://a/"}]')
+        monkeypatch.setenv("S3_SOURCES_PRIVATE", '[{"name": "priv", "callers": ["app-a"], '
+                           '"secret": {"endpoint": "e.example", "scope": "s3://priv"}}]')
+        names = [s["name"] for s in s3config.get_sources()]
+        assert "pub" in names and "priv" in names
+        assert s3config.granted_secret_sql("app-a")
+
+    def test_private_entry_overrides_by_name(self, monkeypatch):
+        monkeypatch.setenv("S3_SOURCES", '[{"name": "x", "https_prefix": "https://a/"}]')
+        monkeypatch.setenv("S3_SOURCES_PRIVATE", '[{"name": "x", "https_prefix": "https://b/"}]')
+        [x] = [s for s in s3config.get_sources() if s["name"] == "x"]
+        assert x["https_prefix"] == "https://b/"
+
+    def test_warnings_never_echo_an_entry(self, monkeypatch, capsys):
+        monkeypatch.setenv("S3_SOURCES_PRIVATE", '[{"secret": {"secret": "TOPSECRET"}}]')
+        s3config.get_sources()
+        monkeypatch.setenv("S3_SOURCES_PRIVATE", '{"secret": "TOPSECRET"}')
+        s3config.get_sources()
+        err = capsys.readouterr().err
+        assert "S3_SOURCES_PRIVATE" in err and "TOPSECRET" not in err

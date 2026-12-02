@@ -51,6 +51,7 @@ spec:
           - tpl
           - tpl-ca
           - tpl-cities
+          - tpl-internal
           - utah-public-lands
           # The idle-routing proxy in schmidtdse-proxy.yaml (#551).
           - duckdb-mcp-proxy
