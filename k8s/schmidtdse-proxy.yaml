@@ -187,6 +187,7 @@ spec:
           - tpl
           - tpl-ca
           - tpl-cities
+          - tpl-internal
           - utah-public-lands
     ports:
     - port: 8000
