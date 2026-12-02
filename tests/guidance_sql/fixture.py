@@ -134,7 +134,7 @@ EXECUTABLE = {
     #   claim the function was broken. Binding this keeps the claim honest.
     # proximity via grid_disk (#522): trails stand in for any point/feature hex
     # with _cng_fid + h8; binds every function and column of the recipe.
-    "h3-guide.md:f0ca85f702": {"<point hex>": TRAILS_HEX, "<area hex>": CD_HEX, "<km>": "5"},
+    "h3-guide.md:4475f3f5d0": {"<point hex>": TRAILS_HEX, "<area hex>": CD_HEX, "<km>": "5"},
     # presence-only over res-10 land children (#355): mean of a 0/1 flag, never
     #   promoted to the res-8 parent. ACE feature x NWI wetlands, no GAP column.
     "h3-guide.md:5660b2ce2c": {
