@@ -353,7 +353,17 @@ A shared server can also hold an app's key itself and grant it to that app's tok
 
 - The secret goes only on `query` connections authorised by one of those tokens. Other callers' reads of the scope fall back to the default `s3` secret. The `X-Glen-App` header plays no part.
 - A granted entry must have a `scope`. An entry whose `callers` is not a list of token names is granted to nobody.
-- Tile serving, tile builds and build markers run on shared connections that never hold a granted secret. So `register_hex_tiles` cannot read a granted bucket, and private data cannot reach the public tile bucket. An app that needs hex tiles of private data still needs its own replica, as above.
+- Hex tiles of a granted caller go to that caller's own private tile store, never to the public tile bucket. Configure one per caller in `TILE_STORES`, a JSON object keyed by token name:
+
+  ```json
+  {"app-a": {"base": "s3://app-a-private/tiles", "endpoint": "s3.example.org",
+             "key_id": "...", "secret": "...",
+             "url_base": "https://app-a.example.org/mcp"}}
+  ```
+
+  The key must list, read and write `base`. It is scoped to `base` and held only by connections that never run caller SQL: a build reads the caller's sources on one connection and writes the pyramid on another. `url_base` is where the app's browser fetches tiles, normally the app's own proxy, which adds its token. It defaults to `MCP_PUBLIC_BASE_URL`.
+- The tiles are served at `/tiles/hex-<caller>/<hash>/…`, only to requests carrying that caller's token, with `Cache-Control: private`. Anyone else gets the 404 of a tileset that does not exist. With `MCP_AUTH_PUBLIC_TILES` on, a tile request that carries a valid token is still identified, so the owner can read its tiles there too. The owner is part of each pyramid's cache key, so callers never share one.
+- A caller with grants but no tile store gets a refusal from `register_hex_tiles`, rather than tiles in the public bucket.
 - Deleting the app's token file revokes the grant, because no request then carries that name.
 
 The trade-off: one server process holds every granted key. Caller SQL cannot read the process's environment or other connections' secrets, because every connection is locked down (see [Local file access and DuckDB settings](#local-file-access-and-duckdb-settings)). But a DuckDB escape on a shared server would expose every app's buckets, not just one. Where that matters, run one server per app.

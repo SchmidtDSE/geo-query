@@ -18,8 +18,10 @@ import anyio
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from auth import CALLER_TOKEN
 from dbconfig import first_row
-from tiles.db import marker_connection
+from tiles.db import store_marker_connection, store_serve_connection
+from tiles.store import store_for_namespace
 from tiles.pyramid import lock_is_stale, read_failed, read_lock
 from tiles.tile_math import (
     h3_edge_padding_deg,
@@ -35,6 +37,8 @@ MVT_CONTENT_TYPE = "application/vnd.mapbox-vector-tile"
 # unless the tileset is explicitly purged and rebuilt. "immutable" tells browsers
 # and CDNs to serve cached responses without revalidation.
 TILE_CACHE_CONTROL = "public, max-age=86400, immutable"
+# A private store's tiles are for one caller: no shared cache may keep them.
+PRIVATE_TILE_CACHE_CONTROL = "private, max-age=86400, immutable"
 
 
 def _lng_to_merc_x(lng: float) -> float:
@@ -55,15 +59,26 @@ _TILESET_NAME = re.compile(r"^[0-9a-f]{16}$")
 
 
 def _valid_tileset(namespace: str, name: str) -> bool:
-    return namespace == "hex" and bool(_TILESET_NAME.match(name))
+    return store_for_namespace(namespace) is not None and bool(_TILESET_NAME.match(name))
 
 
-def _bucket_base() -> str:
-    return os.environ.get("TILE_BUCKET_BASE", "s3://public-output").rstrip("/")
+def _readable_store(namespace: str, name: str):
+    """The store a request may read, or None (answered with 404).
+
+    A private store (#583) is readable only by its owner's token. Anyone else
+    gets the same 404 as for a tileset that does not exist, so a URL tells a
+    stranger nothing.
+    """
+    if not _valid_tileset(namespace, name):
+        return None
+    store = store_for_namespace(namespace)
+    if store.private and CALLER_TOKEN.get() != store.owner:
+        return None
+    return store
 
 
 def _tileset_dir(namespace: str, name: str) -> str:
-    return f"{_bucket_base()}/{namespace}/{name}"
+    return f"{store_for_namespace(namespace).base}/hex/{name}"
 
 
 def _read_metadata(con, namespace: str, name: str):
@@ -124,7 +139,7 @@ def _build_in_progress(namespace: str, name: str):
     returning the lock's first heartbeat.
     """
     output_uri = f"{_tileset_dir(namespace, name)}/"
-    cur = marker_connection().cursor()
+    cur = store_marker_connection(store_for_namespace(namespace)).cursor()
     lock = read_lock(cur, output_uri)
     if lock is None or lock_is_stale(lock):
         return None
@@ -309,6 +324,17 @@ def _run_tile_query(con, sql: str) -> bytes:
     return bytes(row[0])
 
 
+def _serve_connection(request: Request, store):
+    """The public store's shared tile connection, or a private store's own."""
+    if store.private:
+        return store_serve_connection(store)
+    return request.app.state.tile_con
+
+
+def _cache_control(store) -> str:
+    return PRIVATE_TILE_CACHE_CONTROL if store.private else TILE_CACHE_CONTROL
+
+
 async def serve_metadata(request: Request) -> Response:
     """GET /tiles/{namespace}/{name}/metadata.json
 
@@ -323,10 +349,11 @@ async def serve_metadata(request: Request) -> Response:
     namespace = request.path_params["namespace"]
     name = request.path_params["name"]
 
-    if not _valid_tileset(namespace, name):
+    store = _readable_store(namespace, name)
+    if store is None:
         return Response(status_code=404)
 
-    con = request.app.state.tile_con
+    con = _serve_connection(request, store)
     meta = await anyio.to_thread.run_sync(
         _get_cached_metadata, request.app.state, con, namespace, name
     )
@@ -347,7 +374,7 @@ async def serve_metadata(request: Request) -> Response:
                 "Retry-After": str(BUILDING_RETRY_AFTER_SECONDS),
             },
         )
-    return JSONResponse(meta, headers={"Cache-Control": TILE_CACHE_CONTROL})
+    return JSONResponse(meta, headers={"Cache-Control": _cache_control(store)})
 
 
 async def serve_tile(request: Request) -> Response:
@@ -358,10 +385,11 @@ async def serve_tile(request: Request) -> Response:
     x = int(request.path_params["x"])
     y = int(request.path_params["y"])
 
-    if not _valid_tileset(namespace, name):
+    store = _readable_store(namespace, name)
+    if store is None:
         return Response(status_code=404)
 
-    con = request.app.state.tile_con
+    con = _serve_connection(request, store)
 
     meta = await anyio.to_thread.run_sync(
         _get_cached_metadata, request.app.state, con, namespace, name
@@ -398,15 +426,15 @@ async def serve_tile(request: Request) -> Response:
     # Per-tile serve timing (#178) — grep [tile-serve] to spot fat/slow tiles
     # (the symptom of an over-fine zoom->resolution mapping).
     print(
-        f"[tile-serve] hex/{name} z={z} x={x} y={y} res={target_res} "
+        f"[tile-serve] {namespace}/{name} z={z} x={x} y={y} res={target_res} "
         f"bytes={len(mvt_bytes)} {(time.perf_counter() - t0) * 1000:.0f}ms",
         file=sys.stderr,
     )
 
     if not mvt_bytes:
-        return Response(status_code=204, headers={"Cache-Control": TILE_CACHE_CONTROL})
+        return Response(status_code=204, headers={"Cache-Control": _cache_control(store)})
     return Response(
         content=mvt_bytes,
         media_type=MVT_CONTENT_TYPE,
-        headers={"Cache-Control": TILE_CACHE_CONTROL},
+        headers={"Cache-Control": _cache_control(store)},
     )
