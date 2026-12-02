@@ -118,29 +118,42 @@ def _builtin_sources() -> list[dict]:
     ]
 
 
+# Env vars holding registry entries, merged in this order. S3_SOURCES_PRIVATE
+# has the same format and is meant to be set from a Secret, so a private
+# source's bucket, host and key stay out of a public manifest (#583).
+_SOURCE_ENVS = ("S3_SOURCES", "S3_SOURCES_PRIVATE")
+
+
 def get_sources() -> list[dict]:
-    """The active source registry: built-ins merged with the S3_SOURCES env JSON.
+    """The active source registry: built-ins merged with the S3_SOURCES and
+    S3_SOURCES_PRIVATE env JSON, in that order.
 
     Env entries merge over built-ins by name (top-level keys replace; new names
-    append; {"disabled": true} removes). A malformed S3_SOURCES is reported and
+    append; {"disabled": true} removes). A malformed value is reported and
     ignored rather than taking the server down. Parsed per call — the inputs are
-    tiny and this keeps env changes and tests cheap and correct.
+    tiny and this keeps env changes and tests cheap and correct. Entries may
+    hold keys, so warnings never echo them.
     """
     sources = {s["name"]: s for s in _builtin_sources()}
-    raw = os.environ.get("S3_SOURCES", "").strip()
-    if raw:
+    for var in _SOURCE_ENVS:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
         try:
             for entry in json.loads(raw):
                 name = entry.get("name")
                 if not name:
-                    print(f"⚠️ S3_SOURCES entry without a name skipped: {entry!r}", file=sys.stderr)
+                    print(f"⚠️ {var} entry without a name skipped", file=sys.stderr)
                     continue
                 if entry.get("disabled"):
                     sources.pop(name, None)
                     continue
                 sources[name] = {**sources.get(name, {}), **entry}
+        except json.JSONDecodeError as e:
+            # A decode error gives a position, never the text around it.
+            print(f"⚠️ {var} is not valid JSON — ignored: {e}", file=sys.stderr)
         except Exception as e:
-            print(f"⚠️ S3_SOURCES is not valid JSON — ignored: {e}", file=sys.stderr)
+            print(f"⚠️ {var} is not a list of entries — ignored: {type(e).__name__}", file=sys.stderr)
     return list(sources.values())
 
 

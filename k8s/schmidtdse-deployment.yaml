@@ -84,6 +84,16 @@ spec:
         # to NRP.
         - name: S3_SOURCES
           value: '[{"name":"rustfs_ca_wolves","https_prefix":"https://rustfs.nrp-nautilus.io/public-ca-wolves/","s3_prefix":"s3://public-ca-wolves/","secret":{"endpoint":"rustfs.nrp-nautilus.io","scope":"s3://public-ca-wolves","url_style":"path","use_ssl":"true"}}]'
+        # Private sources granted to named callers (#583): the same format as
+        # S3_SOURCES, from a Secret that is not in this repository, so private
+        # buckets, hosts and keys stay out of it. Optional: without the Secret,
+        # no private source is configured.
+        - name: S3_SOURCES_PRIVATE
+          valueFrom:
+            secretKeyRef:
+              name: duckdb-mcp-private-sources
+              key: sources.json
+              optional: true
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # needs `Authorization: Bearer <token>`, /tiles included. One token per
         # app, from the schmidtdse/duckdb-mcp-tokens Secret mounted below: each
