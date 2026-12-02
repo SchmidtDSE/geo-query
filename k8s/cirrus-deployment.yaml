@@ -66,11 +66,11 @@ spec:
         # The v0.9.11 release (main at 5d84727; includes #520, #525, #526, #527).
         # Pinned by digest so both replicas converge on one build. APP_VERSION
         # below must match the tag; CI checks it.
-        image: ghcr.io/schmidtdse/geo-query:v0.12.1@sha256:d72a3e24b1b3bb9c2f7b75cb345753dcf62c75956945981a824c5dd806442f5d
+        image: ghcr.io/schmidtdse/geo-query:v0.13.0@sha256:5ae628fcccb200be21b66a5e35d9de578c75a6d70173866d754c759adff6256f
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.12.1"
+          value: "v0.13.0"
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. The
         # server refuses to start if this directory holds no tokens.
