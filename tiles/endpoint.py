@@ -325,8 +325,8 @@ def _run_tile_query(con, sql: str) -> bytes:
 
 
 def _serve_connection(request: Request, store):
-    """The public store's shared tile connection, or a private store's own."""
-    if store.private:
+    """The shared tile connection, or an isolated store's own (#583, #594)."""
+    if store.isolated:
         return store_serve_connection(store)
     return request.app.state.tile_con
 

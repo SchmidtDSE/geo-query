@@ -1,6 +1,8 @@
 """Pure helper functions for tile math. No side effects, no DuckDB."""
 import hashlib
+import hmac
 import math
+import os
 from typing import Tuple
 
 
@@ -152,8 +154,16 @@ def content_hash(sql: str, finest_res: int, min_res: int, agg: str, zoom_offset:
     dedupe naturally and URLs are CDN-friendly. `sources` fingerprints any
     mutable files the SQL reads (#571); it is left out when empty, so the
     hash of SQL over immutable data is unchanged.
+
+    With TILE_NAME_KEY set (#594), the hash is an HMAC keyed with it, so a
+    tileset's name cannot be computed from its SQL by anyone without the key.
+    Registrations still dedupe within the deployment. Setting or changing the
+    key renames every tileset, so each is rebuilt once on next registration.
     """
     canonical = f"{_LAYOUT_VERSION}\0{sql}\0{finest_res}\0{min_res}\0{agg}\0{zoom_offset}"
     if sources:
         canonical += f"\0{sources}"
+    key = os.environ.get("TILE_NAME_KEY", "").strip()
+    if key:
+        return hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha1).hexdigest()[:16]
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
