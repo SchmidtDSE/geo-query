@@ -148,27 +148,19 @@ EXECUTABLE = {
             "'Estuarine and Marine Wetland')"
         ),
     },
-    # canonical "percent of A that is B" (#563): one fraction per cell per layer at
-    #   the finer layer's native res, fa x fb x area. NWI presence (A, frac 1) in
-    #   ca30x30 GAP 1-2 weights (B), the car-31 shape.
-    "h3-guide.md:a3e793f0d9": {
-        "<A hex>": NWI,
-        "<A frac or 1>": "1",
-        "<A filter>": "state_code = 'CA' AND WETLAND_TYPE = 'Freshwater Emergent Wetland'",
-        "<B hex>": CW10,
-        "<B frac or 1>": "w1 + w2",
-        "<B filter>": "TRUE",
-    },
-    # coarse-A branch of "percent of A that is B" (#563 qwen3.6 study, F1): B (NWI,
-    #   native h10) summed to A's h8 cell by area; A = ACE BioRankSW 5 (native h8).
-    #   The car-31 shape that small models had scored by MAX-over-children; per
-    #   A group (Eco_Name) since r1130's orig-ecoregions-17pct fan-out (812).
-    "h3-guide.md:f06f3b4f55": {
+    # "percent of A that is B", the one share recipe (#563, #431): B's fraction is
+    #   unioned per B cell, its area summed to A's cell, then fa x b_km2 over A's
+    #   area. A = ACE BioRankSW 5 (native h8), B = NWI emergent wetland presence
+    #   (native h10): the coarse-A shape that WCB and mangrove failed in r1202 by
+    #   grouping B's fraction on its h8 column.
+    "h3-guide.md:876616d089": {
         "<A hex>": ACE,
-        "<A group>": "Eco_Name",
+        "<A cell>": "h8",
+        "<A res>": "8",
         "<A frac or 1>": "1",
         "<A filter>": "BioRankSW = 5",
         "<B hex>": NWI,
+        "<B cell>": "h10",
         "<B frac or 1>": "1",
         "<B filter>": "state_code = 'CA' AND WETLAND_TYPE = 'Freshwater Emergent Wetland'",
     },
