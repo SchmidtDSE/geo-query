@@ -476,7 +476,7 @@ from tiles.db import (
     store_marker_connection,
     store_writer_connection,
 )
-from tiles.store import TileStoreError, public_store, store_for_caller
+from tiles.store import TileStoreError, public_store, store_for_caller, tile_bucket_problem
 from tiles.pyramid import (
     MVT_LAYER_NAME,
     _public_base_url,
@@ -494,6 +494,10 @@ from tiles.pyramid import (
     write_failed,
     write_lock,
 )
+# A private tile bucket without its key, or one named public-*, would start
+# healthy and then fail every tile request (#598). Refuse to start instead.
+if (_tile_bucket_problem := tile_bucket_problem()):
+    raise SystemExit(_tile_bucket_problem)
 
 
 # Module-level persistent connection for tile-serve GETs only: small reads of

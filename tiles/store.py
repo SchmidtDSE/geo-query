@@ -132,23 +132,34 @@ def _bucket_key() -> tuple:
     return tuple(sorted(sec.items()))
 
 
-def _prefixes_allowed() -> bool:
-    """Whether owner prefixes may go under TILE_BUCKET_BASE.
+def tile_bucket_problem() -> str | None:
+    """Why TILE_BUCKET_PRIVATE cannot be honoured, or None if it can (#598).
 
     TILE_BUCKET_PRIVATE is the operator's word that the bucket is private; this
-    only catches the plain mistakes. Local bases (tests) are allowed. An S3
-    base needs the tile key, and a bucket named public-* is refused: by the
-    lab's convention those allow anonymous reads.
+    only catches the plain mistakes, and server.py refuses to start on them.
+    Local bases (tests) are allowed. An S3 base needs the tile key, since the
+    tile connections hold no other credential for it, and a bucket named
+    public-* is refused: by the lab's convention those allow anonymous reads.
     """
+    if not tile_bucket_private():
+        return None
     base = _bucket_base()
     if "://" not in base:
-        return True
+        return None
     bucket = base.split("://", 1)[1].split("/", 1)[0]
     if bucket.startswith("public-"):
-        print(f"⚠️ TILE_BUCKET_PRIVATE is set but the tile bucket is named {bucket!r}; "
-              "no private tile prefixes", file=sys.stderr)
-        return False
-    return bool(_bucket_key())
+        return (f"TILE_BUCKET_PRIVATE is set but the tile bucket is named {bucket!r}, "
+                "and public-* buckets allow anonymous reads")
+    if not _bucket_key():
+        return ("TILE_BUCKET_PRIVATE is set but no tile key is: set TILE_WRITE_KEY_ID "
+                "and TILE_WRITE_SECRET to a key for the tile bucket")
+    return None
+
+
+def _prefixes_allowed() -> bool:
+    """Whether owner prefixes may go under TILE_BUCKET_BASE. The server does
+    not start when this is false (#598); the check stays as a second guard."""
+    return tile_bucket_problem() is None
 
 
 def public_store() -> TileStore:
