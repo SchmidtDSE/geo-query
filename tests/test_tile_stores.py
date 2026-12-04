@@ -15,7 +15,8 @@ from auth import CALLER_TOKEN
 from tiles.db import build_tile_connection, store_marker_connection, store_writer_connection
 from tiles.endpoint import serve_metadata, serve_tile
 from tiles.pyramid import build_hex_tiles, prepare_hex_tiles
-from tiles.store import TileStoreError, private_store, public_store, store_for_caller, store_for_namespace
+from tiles.store import (TileStoreError, private_store, public_store, store_for_caller,
+                         store_for_namespace, tile_bucket_problem)
 
 GRANT = {
     "name": "app_a_private",
@@ -223,6 +224,31 @@ class TestPrivateTileBucket:
             monkeypatch.setenv(k, v)
         with pytest.raises(TileStoreError):
             store_for_caller("app-a")
+
+    def test_keyed_private_bucket_is_accepted(self, s3_bucket):
+        assert tile_bucket_problem() is None
+
+    @pytest.mark.parametrize("env, needle", [
+        ({"TILE_BUCKET_BASE": "s3://public-output"}, "public-output"),
+        ({"TILE_WRITE_KEY_ID": ""}, "TILE_WRITE_KEY_ID"),
+    ])
+    def test_startup_refuses_a_misconfigured_bucket(self, s3_bucket, monkeypatch, env, needle):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        problem = tile_bucket_problem()
+        assert problem and needle in problem
+
+    def test_startup_allows_a_local_private_bucket(self, stores, monkeypatch):
+        monkeypatch.setenv("TILE_BUCKET_PRIVATE", "1")
+        monkeypatch.delenv("TILE_WRITE_KEY_ID", raising=False)
+        assert tile_bucket_problem() is None
+
+    @pytest.mark.parametrize("base", ["s3://public-output", "s3://tiles-private"])
+    def test_startup_unchanged_with_the_flag_off(self, monkeypatch, base):
+        monkeypatch.delenv("TILE_BUCKET_PRIVATE", raising=False)
+        monkeypatch.delenv("TILE_WRITE_KEY_ID", raising=False)
+        monkeypatch.setenv("TILE_BUCKET_BASE", base)
+        assert tile_bucket_problem() is None
 
     def test_local_bucket_end_to_end(self, stores, monkeypatch):
         public, _ = stores

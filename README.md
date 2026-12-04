@@ -350,7 +350,7 @@ Browsers never read the tile bucket: the server renders every tile and `metadata
 
 The key is held only by connections that never run caller SQL: the build's writer, the build-marker reader and the connection that serves tiles. Callers' `query` and build-source connections cannot read the bucket, so the bucket's contents cannot be listed or read except through `/tiles`. Public tiles keep `Cache-Control: public`.
 
-In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. Prefixes are refused when the bucket is named `public-*` or no tile key is set.
+In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. The server refuses to start in this mode when the bucket is named `public-*` or no tile key is set, rather than start and fail every tile request.
 
 Tileset names are a hash of the SQL and options, so anyone who can guess the SQL can compute a tile URL. With `TILE_NAME_KEY` set, the hash is keyed with that secret and the URLs cannot be computed. Setting or changing it renames every tileset, so each is rebuilt once.
 
