@@ -589,11 +589,11 @@ def _submit_build(plan: dict, store, grantee: str = "") -> concurrent.futures.Fu
             # build_con runs the caller's SQL. With a tile write key configured
             # (split_tile_writes) it holds read credentials only, and writer_con,
             # which never runs caller SQL, writes the pyramid and its markers.
-            # A private store is always split: its key never meets caller SQL.
+            # An isolated store is always split: its key never meets caller SQL.
             build_con = build_tile_connection(threads=_BUILD_THREADS, grantee=grantee)
             writer_con = (
                 store_writer_connection(store, threads=_BUILD_THREADS)
-                if store.private or split_tile_writes() else None
+                if store.isolated or split_tile_writes() else None
             )
             print(f"[tile-build] hash={h} START pod={_POD_ID} threads={_BUILD_THREADS}"
                   f" split_writes={writer_con is not None}",
@@ -796,7 +796,7 @@ def register_hex_tiles(
             con=read_con, sql=sql, agg=agg,
             finest_res=finest_res, min_res=min_res, zoom_offset=zoom_offset,
             store=store,
-            meta_con=store_marker_connection(store).cursor() if store.private else None,
+            meta_con=store_marker_connection(store).cursor() if store.isolated else None,
         )
         if plan["cached"] is not None:
             result = cached_result_dict(plan, plan["cached"])
@@ -826,7 +826,7 @@ def register_hex_tiles(
             }
 
         try:
-            if store.private or split_tile_writes():
+            if store.isolated or split_tile_writes():
                 # read_con runs caller SQL and holds no write key; a short-lived
                 # writer connection takes the lock.
                 lock_con = store_writer_connection(store, threads=1)

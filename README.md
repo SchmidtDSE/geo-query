@@ -290,6 +290,8 @@ pytest --cov=. tests/
 - `S3_ALLOWED_ENDPOINTS` - extra hosts accepted as the `query` tool's `s3_endpoint`, comma-separated
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
+- `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
+- `TILE_NAME_KEY` - a secret mixed into tileset names, so a tile URL cannot be computed from its SQL (see [A private tile bucket](#a-private-tile-bucket))
 
 ### DuckDB Settings
 
@@ -339,6 +341,19 @@ On the public servers, hex tiles go to `s3://public-output`, which accepts anony
 
 With a write key set, a tile build uses two connections. One runs the caller's SQL with read credentials and aggregates it to the finest resolution. The result streams in Arrow batches to the other, which holds only the write key and never runs caller SQL; it writes that level, builds the coarser ones from the bucket, and writes the metadata and the build's lock and failure markers. Without a write key, builds run on one connection as they always have.
 
+### A private tile bucket
+
+Browsers never read the tile bucket: the server renders every tile and `metadata.json` from the pyramid itself, at `/tiles/…`. So any deployment can keep its tiles in a private bucket with no change to apps or tile URLs (#594). Set:
+
+- `TILE_BUCKET_BASE` to a bucket with no anonymous access, and `TILE_BUCKET_PRIVATE=1`;
+- `TILE_WRITE_KEY_ID` and `TILE_WRITE_SECRET` (and `TILE_WRITE_ENDPOINT` if it is not the default endpoint) to a key that can list, read and write that bucket, and nothing else.
+
+The key is held only by connections that never run caller SQL: the build's writer, the build-marker reader and the connection that serves tiles. Callers' `query` and build-source connections cannot read the bucket, so the bucket's contents cannot be listed or read except through `/tiles`. Public tiles keep `Cache-Control: public`.
+
+In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. Prefixes are refused when the bucket is named `public-*` or no tile key is set.
+
+Tileset names are a hash of the SQL and options, so anyone who can guess the SQL can compute a tile URL. With `TILE_NAME_KEY` set, the hash is keyed with that secret and the URLs cannot be computed. Setting or changing it renames every tileset, so each is rebuilt once.
+
 ### Deploying private apps without a separate server
 
 Rather than maintaining a forked server deployment per app, private geo-agent apps can share the public MCP server endpoint, with a server-side proxy adding their credentials to each call. This reduces idle deployments and ensures all apps benefit from server improvements automatically. Like every app, they still need a bearer token for the endpoint, held server-side (see [Authentication](#authentication)).
@@ -364,7 +379,7 @@ A shared server can also hold an app's key itself and grant it to that app's tok
 
   The key must list, read and write `base`. It is scoped to `base` and held only by connections that never run caller SQL: a build reads the caller's sources on one connection and writes the pyramid on another. `url_base` is where the app's browser fetches tiles, normally the app's own proxy, which adds its token. It defaults to `MCP_PUBLIC_BASE_URL`.
 - The tiles are served at `/tiles/hex-<caller>/<hash>/…`, only to requests carrying that caller's token, with `Cache-Control: private`. Anyone else gets the 404 of a tileset that does not exist. With `MCP_AUTH_PUBLIC_TILES` on, a tile request that carries a valid token is still identified, so the owner can read its tiles there too. The owner is part of each pyramid's cache key, so callers never share one.
-- A caller with grants but no tile store gets a refusal from `register_hex_tiles`, rather than tiles in the public bucket.
+- A caller with grants but no tile store gets a refusal from `register_hex_tiles`, rather than tiles in the public bucket. In a [private tile bucket](#a-private-tile-bucket), it gets a prefix there instead.
 - Deleting the app's token file revokes the grant, because no request then carries that name.
 
 The trade-off: one server process holds every granted key. Caller SQL cannot read the process's environment or other connections' secrets, because every connection is locked down (see [Local file access and DuckDB settings](#local-file-access-and-duckdb-settings)). But a DuckDB escape on a shared server would expose every app's buckets, not just one. Where that matters, run one server per app.

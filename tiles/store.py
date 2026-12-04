@@ -24,6 +24,14 @@ Private tiles are served at /tiles/hex-<caller>/<hash>/..., only to requests
 authorised by that caller's token. A caller with grants and no store cannot
 build tiles: register_hex_tiles refuses rather than fall back to the public
 store.
+
+A private tile bucket (#594). With TILE_BUCKET_PRIVATE=1, TILE_BUCKET_BASE is a
+bucket with no anonymous access, read and written with the tile key
+(TILE_WRITE_KEY_ID / TILE_WRITE_SECRET, see tiles.db). The key is held only by
+connections that never run caller SQL, including the one that serves public
+tiles. A caller with grants and no TILE_STORES entry then gets a prefix of that
+bucket, <TILE_BUCKET_BASE>/private/<caller>/, served only to its token, so no
+app needs a bucket or key of its own.
 """
 import json
 import os
@@ -31,7 +39,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-from s3config import get_sources, granted_callers, infer_use_ssl, sql_quote
+from s3config import default_endpoint, get_sources, granted_callers, infer_use_ssl, sql_quote
 
 PUBLIC_NAMESPACE = "hex"
 _PRIVATE_PREFIX = "hex-"
@@ -50,7 +58,12 @@ class TileStore:
     base: str               # pyramids at <base>/hex/<hash>/
     url_base: str           # origin + prefix of the tile URLs handed out
     owner: str = ""         # token name allowed to read; "" for the public store
-    secret: tuple = ()      # private store key, as sorted (name, value) pairs
+    secret: tuple = ()      # the store's key, as sorted (name, value) pairs
+    # The store's key is kept off connections that run caller SQL: it is
+    # written, read and served only through tiles.db.store_*_connection().
+    # True for every private store, and for the public store in a private
+    # tile bucket (#594).
+    isolated: bool = False
 
     @property
     def private(self) -> bool:
@@ -63,12 +76,12 @@ class TileStore:
         return f"{self.url_base}/tiles/{self.namespace}/{h}/{{z}}/{{x}}/{{y}}.pbf"
 
     def secret_sql(self) -> str | None:
-        """CREATE SECRET for a private store's key, scoped to its base."""
-        if not self.private:
+        """CREATE SECRET for an isolated store's key, scoped to its base."""
+        if not self.isolated:
             return None
         sec = dict(self.secret)
         endpoint = sec.get("endpoint", "")
-        if not endpoint:
+        if not endpoint or not sec.get("key_id"):
             return None  # a local base (tests) needs no key
         use_ssl = str(sec.get("use_ssl", infer_use_ssl(endpoint))).strip().lower()
         parts = [
@@ -94,9 +107,55 @@ def _public_base_url() -> str:
     return os.environ.get("MCP_PUBLIC_BASE_URL", "https://duckdb-mcp.nrp-nautilus.io").rstrip("/")
 
 
+def tile_bucket_private() -> bool:
+    """True when TILE_BUCKET_BASE is a private bucket (TILE_BUCKET_PRIVATE=1)."""
+    return os.environ.get("TILE_BUCKET_PRIVATE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _bucket_base() -> str:
+    return os.environ.get("TILE_BUCKET_BASE", "s3://public-output").rstrip("/")
+
+
+def _bucket_key() -> tuple:
+    """The tile key (TILE_WRITE_*), as TileStore.secret pairs; () if unset."""
+    key_id = os.environ.get("TILE_WRITE_KEY_ID", "").strip()
+    if not key_id:
+        return ()
+    endpoint = os.environ.get("TILE_WRITE_ENDPOINT", "").strip() or default_endpoint()
+    sec = {
+        "endpoint": endpoint,
+        "key_id": key_id,
+        "secret": os.environ.get("TILE_WRITE_SECRET", "").strip(),
+        "url_style": os.environ.get("TILE_WRITE_URL_STYLE", "path"),
+        "use_ssl": (os.environ.get("TILE_WRITE_USE_SSL") or infer_use_ssl(endpoint)).strip().lower(),
+    }
+    return tuple(sorted(sec.items()))
+
+
+def _prefixes_allowed() -> bool:
+    """Whether owner prefixes may go under TILE_BUCKET_BASE.
+
+    TILE_BUCKET_PRIVATE is the operator's word that the bucket is private; this
+    only catches the plain mistakes. Local bases (tests) are allowed. An S3
+    base needs the tile key, and a bucket named public-* is refused: by the
+    lab's convention those allow anonymous reads.
+    """
+    base = _bucket_base()
+    if "://" not in base:
+        return True
+    bucket = base.split("://", 1)[1].split("/", 1)[0]
+    if bucket.startswith("public-"):
+        print(f"⚠️ TILE_BUCKET_PRIVATE is set but the tile bucket is named {bucket!r}; "
+              "no private tile prefixes", file=sys.stderr)
+        return False
+    return bool(_bucket_key())
+
+
 def public_store() -> TileStore:
-    base = os.environ.get("TILE_BUCKET_BASE", "s3://public-output").rstrip("/")
-    return TileStore(namespace=PUBLIC_NAMESPACE, base=base, url_base=_public_base_url())
+    if tile_bucket_private():
+        return TileStore(namespace=PUBLIC_NAMESPACE, base=_bucket_base(),
+                         url_base=_public_base_url(), secret=_bucket_key(), isolated=True)
+    return TileStore(namespace=PUBLIC_NAMESPACE, base=_bucket_base(), url_base=_public_base_url())
 
 
 def _configured() -> dict:
@@ -115,11 +174,21 @@ def _configured() -> dict:
 
 
 def private_store(owner: str) -> TileStore | None:
-    """The private store configured for `owner`, or None."""
+    """The private store for `owner`, or None.
+
+    Its TILE_STORES entry if it has one. Otherwise, in a private tile bucket
+    (#594), a caller with grants gets <TILE_BUCKET_BASE>/private/<owner>,
+    under the deployment's tile key scoped to that prefix.
+    """
     if not owner or not _OWNER.fullmatch(owner):
         return None
     cfg = _configured().get(owner)
     if not isinstance(cfg, dict) or not str(cfg.get("base", "")).strip():
+        if tile_bucket_private() and has_grants(owner) and _prefixes_allowed():
+            return TileStore(namespace=_PRIVATE_PREFIX + owner,
+                             base=f"{_bucket_base()}/private/{owner}",
+                             url_base=_public_base_url(), owner=owner,
+                             secret=_bucket_key(), isolated=True)
         return None
     base = str(cfg["base"]).strip().rstrip("/")
     secret = tuple(sorted(
@@ -128,7 +197,7 @@ def private_store(owner: str) -> TileStore | None:
     ))
     url_base = str(cfg.get("url_base") or _public_base_url()).rstrip("/")
     return TileStore(namespace=_PRIVATE_PREFIX + owner, base=base, url_base=url_base,
-                     owner=owner, secret=secret)
+                     owner=owner, secret=secret, isolated=True)
 
 
 def has_grants(caller: str) -> bool:
@@ -155,7 +224,8 @@ def store_for_caller(caller: str) -> TileStore:
         raise TileStoreError(
             "Hex tiles are not available to this app on this server: it reads private "
             "data, and no private tile store is configured for it. Ask the server's "
-            "operators to add one (TILE_STORES)."
+            "operators to add one (TILE_STORES) or to use a private tile bucket "
+            "(TILE_BUCKET_PRIVATE)."
         )
     return public_store()
 

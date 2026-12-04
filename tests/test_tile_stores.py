@@ -172,3 +172,93 @@ class TestPrivateTiles:
         r = client.get(f"/tiles/hex/{h}/metadata.json")
         assert r.status_code == 200
         assert r.headers["cache-control"].startswith("public")
+
+
+class TestPrivateTileBucket:
+    """TILE_BUCKET_PRIVATE (#594): one private bucket, owner prefixes in it."""
+
+    S3_ENV = {"TILE_BUCKET_BASE": "s3://tiles-private", "TILE_BUCKET_PRIVATE": "1",
+              "TILE_WRITE_KEY_ID": "TK", "TILE_WRITE_SECRET": "TS",
+              "TILE_WRITE_ENDPOINT": "s3.example.org"}
+
+    @pytest.fixture
+    def s3_bucket(self, monkeypatch):
+        monkeypatch.setenv("S3_SOURCES", json.dumps([GRANT]))
+        monkeypatch.delenv("TILE_STORES", raising=False)
+        for k, v in self.S3_ENV.items():
+            monkeypatch.setenv(k, v)
+
+    def test_public_store_is_isolated_with_the_tile_key(self, s3_bucket):
+        store = public_store()
+        assert store.isolated and not store.private
+        sql = store.secret_sql()
+        assert "SCOPE 's3://tiles-private'" in sql and "KEY_ID 'TK'" in sql
+        con = store_writer_connection(store, threads=1)
+        try:
+            names = {r[0] for r in con.sql("SELECT name FROM duckdb_secrets()").fetchall()}
+            assert names == {"tile_store"}
+        finally:
+            con.close()
+
+    def test_granted_caller_gets_a_prefix(self, s3_bucket):
+        store = store_for_caller("app-a")
+        assert store.private and store.isolated
+        assert store.base == "s3://tiles-private/private/app-a"
+        assert "SCOPE 's3://tiles-private/private/app-a'" in store.secret_sql()
+        assert store_for_namespace("hex-app-a") == store
+
+    def test_ungranted_caller_gets_no_prefix(self, s3_bucket):
+        assert store_for_caller("app-b") == public_store()
+        assert store_for_namespace("hex-app-b") is None
+
+    def test_tile_stores_entry_wins(self, s3_bucket, monkeypatch):
+        monkeypatch.setenv("TILE_STORES", json.dumps({"app-a": {"base": "s3://own/tiles"}}))
+        assert store_for_caller("app-a").base == "s3://own/tiles"
+
+    @pytest.mark.parametrize("env", [{"TILE_BUCKET_BASE": "s3://public-output"},
+                                     {"TILE_WRITE_KEY_ID": ""},
+                                     {"TILE_BUCKET_PRIVATE": ""}])
+    def test_no_prefix_without_a_private_keyed_bucket(self, s3_bucket, monkeypatch, env):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        with pytest.raises(TileStoreError):
+            store_for_caller("app-a")
+
+    def test_local_bucket_end_to_end(self, stores, monkeypatch):
+        public, _ = stores
+        monkeypatch.delenv("TILE_STORES")
+        monkeypatch.setenv("TILE_BUCKET_PRIVATE", "1")
+        priv = _build(store_for_caller("app-a"), "app-a")
+        pub = _build(public_store(), "")
+        assert (public / "private" / "app-a" / "hex" / priv["hash"] / "metadata.json").exists()
+        assert (public / "hex" / pub["hash"] / "metadata.json").exists()
+
+        class _NoSharedCon:
+            def cursor(self):
+                raise AssertionError("an isolated store must not use the shared tile connection")
+
+        app = Starlette(routes=[
+            Route("/tiles/{namespace}/{name}/{z:int}/{x:int}/{y:int}.pbf", serve_tile),
+            Route("/tiles/{namespace}/{name}/metadata.json", serve_metadata, methods=["GET"]),
+        ])
+        app.add_middleware(_TestToken)
+        app.state.tile_con = _NoSharedCon()
+        client = TestClient(app)
+        r = client.get(f"/tiles/hex/{pub['hash']}/metadata.json")
+        assert r.status_code == 200 and r.headers["cache-control"].startswith("public")
+        assert client.get(f"/tiles/hex/{pub['hash']}/5/5/12.pbf").status_code in (200, 204)
+        meta = f"/tiles/hex-app-a/{priv['hash']}/metadata.json"
+        assert client.get(meta, headers={"X-Test-Token": "app-a"}).status_code == 200
+        assert client.get(meta, headers={"X-Test-Token": "app-b"}).status_code == 404
+
+
+class TestKeyedTileNames:
+    def test_name_key_changes_the_hash(self, monkeypatch):
+        from tiles.tile_math import content_hash
+        args = dict(sql="SELECT 1", finest_res=8, min_res=2, agg="AVG", zoom_offset=4)
+        plain = content_hash(**args)
+        monkeypatch.setenv("TILE_NAME_KEY", "k1")
+        k1 = content_hash(**args)
+        assert k1 != plain and k1 == content_hash(**args) and len(k1) == 16
+        monkeypatch.setenv("TILE_NAME_KEY", "k2")
+        assert content_hash(**args) != k1

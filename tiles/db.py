@@ -208,8 +208,9 @@ def marker_connection() -> duckdb.DuckDBPyConnection:
 # ---------------------------------------------------------------------------
 # Private tile stores (#583, tiles/store.py)
 # ---------------------------------------------------------------------------
-# A private store's key is held only by connections that never run caller SQL:
-# the writer, the marker reader and the tile server. The build's source side is
+# An isolated store's key (every private store, and the public store in a
+# private tile bucket, #594) is held only by connections that never run caller
+# SQL: the writer, the marker reader and the tile server. The build's source side is
 # build_tile_connection(grantee=...), which holds the caller's grants and no
 # store key.
 
@@ -225,9 +226,10 @@ def _store_connection(store, threads: int | None = None) -> duckdb.DuckDBPyConne
 def store_writer_connection(store, threads: int | None = None) -> duckdb.DuckDBPyConnection:
     """A connection that writes `store`. It must never run caller SQL.
 
-    For the public store this is build_tile_writer_connection(), unchanged.
+    For a store that is not isolated (the public store in a public bucket)
+    this is build_tile_writer_connection(), unchanged.
     """
-    if not store.private:
+    if not store.isolated:
         return build_tile_writer_connection(threads)
     return _store_connection(store, threads)
 
@@ -237,7 +239,7 @@ _store_cons_lock = threading.Lock()
 
 
 def store_serve_connection(store) -> duckdb.DuckDBPyConnection:
-    """The long-lived connection that serves a private store's tiles and
+    """The long-lived connection that serves an isolated store's tiles and
     metadata. It holds only that store's key and never runs caller SQL. Use a
     cursor per request."""
     key = ("serve", store)
@@ -251,8 +253,9 @@ def store_serve_connection(store) -> duckdb.DuckDBPyConnection:
 
 def store_marker_connection(store) -> duckdb.DuckDBPyConnection:
     """The connection that reads a store's build markers, uncached (see
-    marker_connection). For the public store this is marker_connection()."""
-    if not store.private:
+    marker_connection). For a store that is not isolated this is
+    marker_connection()."""
+    if not store.isolated:
         return marker_connection()
     key = ("marker", store)
     with _store_cons_lock:
