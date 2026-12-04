@@ -17,7 +17,7 @@
 # Rollout, with the release that first carries QUERY_WORKERS (#552): apply this
 # file (proxy and its NetworkPolicy) and schmidtdse-networkpolicy.yaml (which
 # lets the proxy reach the MCP pods), wait for the proxy to be Ready, apply
-# schmidtdse-deployment.yaml (release pin, QUERY_WORKERS=1, 4 replicas), then
+# schmidtdse-deployment.yaml (release pin, QUERY_WORKERS=1, 16 replicas), then
 # apply schmidtdse-service.yaml, which points duckdb-mcp at this proxy. To undo,
 # point the Service back at app: duckdb-mcp.
 apiVersion: v1
