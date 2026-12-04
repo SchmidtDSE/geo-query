@@ -67,6 +67,17 @@ spec:
         # (mcp-egress-networkpolicy.yaml) allows port 80 for it.
         - name: MCP_PUBLIC_BASE_URL
           value: "https://duckdb-mcp.nrp-nautilus.io"
+        # Private sources granted to named callers (#583, #597): the same format
+        # as S3_SOURCES, from a Secret that is not in this repository, so private
+        # buckets, hosts and keys stay out of it. Optional: without the Secret,
+        # no private source is configured. wyoming's sources are read through
+        # its S3 gateway, which mcp-egress-wyoming-gateway.yaml opens.
+        - name: S3_SOURCES_PRIVATE
+          valueFrom:
+            secretKeyRef:
+              name: duckdb-mcp-private-sources
+              key: sources.json
+              optional: true
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. One
         # token per app namespace, from the duckdb-mcp-tokens Secret mounted

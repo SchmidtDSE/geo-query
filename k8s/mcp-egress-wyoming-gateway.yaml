@@ -1,0 +1,30 @@
+# Egress from the prod DuckDB MCP server to wyoming's S3 gateway (#597).
+#
+# wyoming's private data is read through its in-namespace gateway
+# (app: wyoming-s3-gateway, an nginx on port 8080 behind a Service on port 80),
+# with the key granted to wyoming's token in duckdb-mcp-private-sources.
+# mcp-egress-networkpolicy.yaml admits public addresses only, so this adds the
+# gateway. NetworkPolicies add up, so this widens mcp-egress for prod alone:
+# dev and bench hold no private sources and do not need it.
+#
+# The gateway's own ingress policy, which admits this server, lives in
+# boettiger-lab/wyoming.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-egress-wyoming-gateway
+  namespace: biodiversity
+spec:
+  podSelector:
+    matchLabels:
+      app: duckdb-mcp
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: wyoming-s3-gateway
+    ports:
+    - port: 8080
+      protocol: TCP
