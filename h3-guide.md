@@ -9,33 +9,29 @@ If you browse the catalog and only find a GeoParquet with no hex equivalent, **s
 **This is an interactive tool; a person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
 
 ## Percent of A that is B
-<!-- prov: issue=#563,#589 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-02 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
+<!-- prov: issue=#563,#589,#431 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-12-04 cell=car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
 
-**Work at the native resolution of the finer layer** (its STAC says which; `h8`/`h9` columns on a res-10 asset are parent keys, not area units). Give each cell one fraction per layer (presence = 1; a `hex-weights` asset → `w1 + w2`; overlapping polygons such as WDPA → `MAX(cover_frac)`), then weight by cell area:
-
-```sql
--- shown at res 10; use the finer layer's native column
-WITH a AS (SELECT h10, h0, MAX(<A frac or 1>) AS fa FROM read_parquet('<A hex>') WHERE <A filter> GROUP BY h10, h0),
-     b AS (SELECT h10, h0, MAX(<B frac or 1>) AS fb FROM read_parquet('<B hex>') WHERE <B filter> GROUP BY h10, h0)
-SELECT 100 * SUM(a.fa * COALESCE(b.fb, 0) * h3_cell_area(a.h10, 'km^2'))
-           / SUM(a.fa * h3_cell_area(a.h10, 'km^2')) AS pct_a_in_b
-FROM a LEFT JOIN b USING (h10, h0);
-```
-
-Never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN` B, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `1 − Σw` (`100 − pct`), never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
-
-**When A is coarser than B** (A native at res 8, B at res 9 or 10): B's `cover_frac` is the share of B's own finest cell, never of the `h8` parent column in B's file. Do two steps in order: first one value per B cell (`MAX` over overlapping rows), then average it up to A's cell, `fb = SUM(f × h3_cell_area(<B cell>)) / h3_cell_area(<A cell>)` grouped by A's cell. A rolled-up fraction above 1 means the first step was skipped. Never put `MAX`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on A's coarse key: that scores a whole parent by its most-covered child. Sum A's area from A alone, one row per A cell: never sum A's cell area after joining B's children, which counts it once per child.
+**One recipe for every share or overlap.** Read each layer's native resolution from its STAC: `h8`/`h9` columns on a res-10 asset are parent keys, not its cells. Put A's native cell column in `<A cell>` and B's in `<B cell>`; when they are the same column, the roll-up step changes nothing. Give each cell one fraction per layer (presence = 1; a `hex-weights` asset → `w1 + w2`; overlapping polygons such as WDPA → `MAX(cover_frac)`), then:
 
 ```sql
--- A native res 8, B native res 10, per A group: B's covered area summed up to A's cell
-WITH b AS (SELECT h10, h0, MAX(<B frac or 1>) AS f FROM read_parquet('<B hex>') WHERE <B filter> GROUP BY h10, h0),
-     b_up AS (SELECT h3_cell_to_parent(h10, 8) AS h8, h0, SUM(f * h3_cell_area(h10, 'km^2')) AS b_km2 FROM b GROUP BY 1, 2),
-     a AS (SELECT <A group> AS grp, h8, h0, MAX(<A frac or 1>) AS fa FROM read_parquet('<A hex>') WHERE <A filter> GROUP BY 1, 2, 3)
-SELECT a.grp,
-       100 * SUM(a.fa * COALESCE(u.b_km2, 0)) / SUM(a.fa * h3_cell_area(a.h8, 'km^2')) AS pct_a_in_b
-FROM a LEFT JOIN b_up u USING (h8, h0)
-GROUP BY a.grp;
+-- e.g. A native res 8 (<A cell> = h8, <A res> = 8), B native res 10 (<B cell> = h10)
+WITH b AS (SELECT <B cell> AS cell, h0, MAX(<B frac or 1>) AS f
+           FROM read_parquet('<B hex>') WHERE <B filter> GROUP BY 1, 2),
+     b_up AS (SELECT h3_cell_to_parent(cell, <A res>) AS a_cell, h0,
+                     SUM(f * h3_cell_area(cell, 'km^2')) AS b_km2
+              FROM b GROUP BY 1, 2),
+     a AS (SELECT <A cell> AS a_cell, h0, MAX(<A frac or 1>) AS fa
+           FROM read_parquet('<A hex>') WHERE <A filter> GROUP BY 1, 2)
+SELECT 100 * SUM(a.fa * COALESCE(u.b_km2, 0))
+           / SUM(a.fa * h3_cell_area(a.a_cell, 'km^2')) AS pct_a_in_b
+FROM a LEFT JOIN b_up u USING (a_cell, h0);
 ```
+
+B's fraction is a share of B's own cell, so it reaches A's cell only through `b_up`: first one value per B cell, then its area summed to A's cell. Never put `MAX`, `AVG`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on a coarser column in B's file, and never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN`, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `100 − pct`, never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
+
+- **A per-cell area instead of a fraction** (e.g. a class-area column): `fa` is that area in km² divided by `h3_cell_area(<A cell>, 'km^2')`.
+- **A share per group of A:** add the group column to `a` and `GROUP BY` it in the final `SELECT`.
+- **B coarser than A:** join `h3_cell_to_parent(<A cell>, <B res>)` to B's cell and use B's fraction directly.
 
 ## The H3 Data Model
 <!-- prov: issue=#92,#93,#549 models=unrecorded added=2026-04-21 cell=background tier=core -->
