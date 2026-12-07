@@ -63,7 +63,7 @@ spec:
           sizeLimit: 50Gi
       containers:
       - name: server
-        # The v0.9.11 release (main at 5d84727; includes #520, #525, #526, #527).
+        # The current release, the same digest prod pins (k8s/deployment.yaml).
         # Pinned by digest so both replicas converge on one build. APP_VERSION
         # below must match the tag; CI checks it.
         image: ghcr.io/schmidtdse/geo-query:v0.14.0@sha256:a8cdd984dea1689ff3f41851f8b51ecf17d6b347e7fb280a89e4d30cc1f2d18c
