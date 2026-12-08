@@ -92,9 +92,16 @@ def build_pyramid_statements(
 
     AVG mode stores an internal `__pyramid_weight` column alongside the aggregate
     so parent rollups produce correctly weighted averages instead of an
-    unweighted mean-of-means.
+    unweighted mean-of-means. AVG averages over the children present, so it
+    suits values where a missing child means "no data" (carbon, elevation).
+
+    SHARE is for a fraction of each cell (0-1, e.g. cover_frac). A parent is the
+    mean over ALL its children, and a child the SQL omits counts as 0, so a
+    parent's share is the share of its whole area (#431 item 7). Each Phase 2
+    step goes down one resolution, so the divisor is the child count: 7, or 6
+    under a pentagon.
     """
-    _VALID_AGG = {"AVG", "SUM", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"}
+    _VALID_AGG = {"AVG", "SUM", "MIN", "MAX", "COUNT", "COUNT_DISTINCT", "SHARE"}
     agg_upper = agg.upper()
     if agg_upper not in _VALID_AGG:
         raise ValueError(f"agg must be one of {_VALID_AGG}, got {agg!r}")
@@ -134,6 +141,16 @@ def build_pyramid_statements(
         # double-count keys shared across siblings) — a lower bound at coarse
         # zoom. See render_recipe / value_stats note and h3-guide.md.
         phase2_values = ", ".join(f'MAX({_ident(c)}) AS {_ident(c)}' for c in value_columns)
+    elif agg_upper == "SHARE":
+        # Phase 1: one share per finest cell (AVG if the SQL returned several rows).
+        phase1_values = ", ".join(f'AVG({_ident(c)}) AS {_ident(c)}' for c in value_columns)
+        # Phase 2: sum of the children present over the full child count, so
+        # absent children count as 0. Pentagons have 6 children, not 7.
+        def phase2_values(res: int) -> str:
+            n_children = f"(CASE WHEN h3_is_pentagon(h3_cell_to_parent(h, {res})) THEN 6 ELSE 7 END)"
+            return ", ".join(
+                f'SUM({_ident(c)}) / {n_children} AS {_ident(c)}' for c in value_columns
+            )
     else:  # AVG
         # Phase 1: average raw source rows + carry COUNT for weighted parents.
         phase1_values = (
@@ -168,7 +185,7 @@ def build_pyramid_statements(
             "COPY (\n"
             f"  SELECT h3_cell_to_parent(h, {res}) AS h,\n"
             f"         h0,\n"
-            f"         {phase2_values},\n"
+            f"         {phase2_values(res) if callable(phase2_values) else phase2_values},\n"
             f"         {res} AS res\n"
             f"  FROM read_parquet('{src_uri}', hive_partitioning=true)\n"
             f"  GROUP BY 1, 2\n"
