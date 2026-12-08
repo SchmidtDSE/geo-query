@@ -171,6 +171,24 @@ class TestBuildPyramidStatements:
         assert 'SUM("v2" * __pyramid_weight) / SUM(__pyramid_weight) AS "v2"' in stmts[1]
         assert "SUM(__pyramid_weight) AS __pyramid_weight" in stmts[1]
 
+    def test_share_mode_parents_divide_by_full_child_count(self):
+        # #431 item 7: a share's parent is the mean over ALL children, a missing
+        # child counting as 0, so the divisor is the child count (7, or 6 under a
+        # pentagon), never the number of children present. No weight column.
+        stmts = build_pyramid_statements(
+            user_sql="SELECT h5, cover_frac FROM src",
+            finest_res=5, min_res=2, agg="SHARE",
+            value_columns=["cover_frac"], h3_column="h5",
+            output_uri="s3://public-output/hex/abc/",
+        )
+        assert 'AVG("cover_frac") AS "cover_frac"' in stmts[0]
+        for res, s in zip(range(4, 1, -1), stmts[1:]):
+            assert (
+                f'SUM("cover_frac") / (CASE WHEN h3_is_pentagon(h3_cell_to_parent(h, {res})) '
+                f'THEN 6 ELSE 7 END) AS "cover_frac"'
+            ) in s
+        assert all("__pyramid_weight" not in s for s in stmts)
+
     def test_count_distinct_mode_finest_exact_parents_max(self):
         # #331: COUNT_DISTINCT is exact at the finest level and rolls up with
         # MAX (a lower bound) because distinct-count is not pyramid-composable.
@@ -388,6 +406,26 @@ class TestRegisterHexTiles:
             partition = local_bucket / "hex" / result["hash"] / f"res={res}"
             assert partition.exists(), f"Missing res={res}"
             assert any(partition.iterdir()), f"Empty res={res}"
+
+    def test_share_counts_missing_children_as_zero(self, local_bucket, h3_conn):
+        # #431 item 7, end to end: one res-6 child at share 0.7 under a res-5
+        # parent. AVG says the parent is 0.7 (mean of the one child present);
+        # SHARE says 0.1 (0.7 over all 7 children, the other six counting as 0).
+        user_sql = "SELECT h3_latlng_to_cell(37.8, -122.3, 6) AS h6, 0.7 AS cover_frac"
+        out = {}
+        for agg in ("AVG", "SHARE"):
+            result = register_hex_tiles(
+                con=h3_conn, sql=user_sql, finest_res=6, min_res=4, agg=agg, zoom_offset=-1,
+            )
+            out[agg] = {
+                res: h3_conn.sql(
+                    "SELECT cover_frac FROM read_parquet("
+                    f"'{local_bucket}/hex/{result['hash']}/res={res}/**/*.parquet')"
+                ).fetchall()[0][0]
+                for res in (6, 5, 4)
+            }
+        assert out["AVG"] == pytest.approx({6: 0.7, 5: 0.7, 4: 0.7})
+        assert out["SHARE"] == pytest.approx({6: 0.7, 5: 0.1, 4: 0.1 / 7})
 
     def test_auto_detects_finest_res_from_h3_column(self, local_bucket, h3_conn):
         # No finest_res passed — should be detected via h3_get_resolution

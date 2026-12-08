@@ -698,7 +698,11 @@ def register_hex_tiles(
           single row per cell and drop your value column.
         - "AVG" / "SUM" / "MIN" / "MAX": SQL must return at least one
           numeric value column after the H3 index; each is aggregated by
-          `agg` at every coarser level.
+          `agg` at every coarser level. AVG averages over the cells your SQL
+          returned, for values where a missing cell means "no data".
+        - "SHARE": for a fraction of each cell's area (0–1, e.g. cover_frac).
+          A coarser hex shows the share of its whole area: a cell your SQL
+          did not return counts as 0. Use it instead of AVG for coverage.
         - "COUNT_DISTINCT": SQL must return a KEY column after the H3 index
           (the thing counted distinctly, e.g. specieskey for species
           richness). Output property is that column, holding the distinct
