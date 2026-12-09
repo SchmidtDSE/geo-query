@@ -78,6 +78,16 @@ spec:
               name: duckdb-mcp-private-sources
               key: sources.json
               optional: true
+        # Private hex tile stores for those callers (#583), from the same
+        # Secret: a caller with granted sources builds tiles only into its own
+        # store, and is refused without one. Served at /tiles/hex-<caller>/ to
+        # that caller's token only. Optional, like the sources above.
+        - name: TILE_STORES
+          valueFrom:
+            secretKeyRef:
+              name: duckdb-mcp-private-sources
+              key: tile-stores.json
+              optional: true
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. One
         # token per app namespace, from the duckdb-mcp-tokens Secret mounted
