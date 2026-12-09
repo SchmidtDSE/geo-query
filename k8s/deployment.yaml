@@ -70,8 +70,8 @@ spec:
         # Private sources granted to named callers (#583, #597): the same format
         # as S3_SOURCES, from a Secret that is not in this repository, so private
         # buckets, hosts and keys stay out of it. Optional: without the Secret,
-        # no private source is configured. wyoming's sources are read through
-        # its S3 gateway, which mcp-egress-wyoming-gateway.yaml opens.
+        # no private source is configured. wyoming's sources are read directly
+        # from s3.carlboettiger.info over https, which mcp-egress already allows.
         - name: S3_SOURCES_PRIVATE
           valueFrom:
             secretKeyRef:
