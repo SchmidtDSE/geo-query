@@ -95,9 +95,32 @@ spec:
         # add their token server-side in their nginx.
         - name: MCP_AUTH_TOKENS_DIR
           value: /etc/mcp-tokens
-        # Hex tiles stay public: their data is in the public-output bucket.
+        # Hex tiles are served without a token. The pyramids are in a private
+        # bucket (#594), and only this server reads it.
         - name: MCP_AUTH_PUBLIC_TILES
           value: "true"
+        # Private tile bucket (#594, #595) on NRP rustfs, shared with dev and bench under
+        # their own prefixes. The write key
+        # (rustfs-private-tiles-write, this bucket only) goes only on connections
+        # that never run caller SQL. A caller with granted sources and no
+        # TILE_STORES entry gets its own prefix here. Use the public host: the
+        # in-cluster rustfs address times out from app namespaces.
+        - name: TILE_BUCKET_BASE
+          value: "s3://private-tiles-biodiversity/prod"
+        - name: TILE_BUCKET_PRIVATE
+          value: "1"
+        - name: TILE_WRITE_ENDPOINT
+          value: "rustfs.nrp-nautilus.io"
+        - name: TILE_WRITE_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-write
+              key: TILE_WRITE_KEY_ID
+        - name: TILE_WRITE_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-write
+              key: TILE_WRITE_SECRET
         # Pod's cgroup memory limit → DuckDB memory_limit (~80%), so an oversized
         # query spills to /tmp instead of OOM-killing the replica and every
         # co-tenant query on it (#270).
