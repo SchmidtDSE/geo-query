@@ -319,15 +319,14 @@ def _describe(con, path: str) -> dict:
 
 
 def _exists(con, path: str) -> bool:
-    """Whether `path` is already stored. On S3, glob() of a path with no
-    wildcard sends a HEAD request and raises on a 404, where a local glob()
-    returns no rows."""
-    try:
-        return first_row(con.sql(f"SELECT count(*) FROM glob('{sql_quote(path)}')"))[0] > 0
-    except duckdb.HTTPException as e:
-        if "404" in str(e):
-            return False
-        raise
+    """Whether `path` is already stored.
+
+    On S3, glob() of a path with no wildcard does not check the object: it
+    returns the path whether or not it exists. A trailing wildcard makes it
+    list the prefix, which returns only keys that exist.
+    """
+    rows = con.sql(f"SELECT file FROM glob('{sql_quote(path)}*')").fetchall()
+    return any(r[0] == path for r in rows)
 
 
 def store_upload(caller: str, data: bytes) -> dict:

@@ -217,20 +217,27 @@ class TestRoute:
 
 
 class TestExists:
-    """On S3, glob() of an exact path raises on a 404 (seen on dev, #586)."""
+    """On S3, glob() of an exact path returns it even when it does not exist
+    (seen on dev, #586), so the check lists with a trailing wildcard."""
 
     class _Con:
-        def __init__(self, exc):
-            self.exc = exc
+        def __init__(self, files):
+            self.files, self.seen = files, []
 
-        def sql(self, _):
-            raise self.exc
+        def sql(self, q):
+            self.seen.append(q)
+            files = self.files
 
-    def test_s3_404_means_absent(self):
-        e = duckdb.HTTPException("HTTP Error: HTTP HEAD error checking 's3://b/u/x.parquet' (HTTP 404 Not Found)")
-        assert uploads._exists(self._Con(e), "s3://b/u/x.parquet") is False
+            class _Rel:
+                def fetchall(self):
+                    return [(f,) for f in files]
+            return _Rel()
 
-    def test_other_http_errors_raise(self):
-        e = duckdb.HTTPException("HTTP Error: HTTP HEAD error (HTTP 403 Forbidden)")
-        with pytest.raises(duckdb.HTTPException):
-            uploads._exists(self._Con(e), "s3://b/u/x.parquet")
+    def test_lists_with_a_wildcard(self):
+        con = self._Con([])
+        assert uploads._exists(con, "s3://b/u/x.parquet") is False
+        assert "glob('s3://b/u/x.parquet*')" in con.seen[0]
+
+    def test_needs_an_exact_match(self):
+        assert uploads._exists(self._Con(["s3://b/u/x.parquet"]), "s3://b/u/x.parquet")
+        assert not uploads._exists(self._Con(["s3://b/u/x.parquet.tmp"]), "s3://b/u/x.parquet")
