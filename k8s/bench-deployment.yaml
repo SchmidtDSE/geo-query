@@ -86,10 +86,28 @@ spec:
           value: "https://bench-duckdb-mcp.nrp-nautilus.io"
         - name: MCP_AUTH_TOKENS_DIR
           value: /etc/mcp-tokens
-        # Hex tiles stay public, as on prod: their data is in the public-output
-        # bucket, and glen fetches metadata.json without a token.
+        # Hex tiles are served without a token. The pyramids are in a private
+        # bucket (#594), and only this server reads it.
         - name: MCP_AUTH_PUBLIC_TILES
           value: "true"
+        # Private tile bucket (#594), shared with prod and dev under its own
+        # prefix. The write key goes only on connections that never run caller SQL.
+        - name: TILE_BUCKET_BASE
+          value: "s3://private-tiles-biodiversity/bench"
+        - name: TILE_BUCKET_PRIVATE
+          value: "1"
+        - name: TILE_WRITE_ENDPOINT
+          value: "rustfs.nrp-nautilus.io"
+        - name: TILE_WRITE_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-write
+              key: TILE_WRITE_KEY_ID
+        - name: TILE_WRITE_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-write
+              key: TILE_WRITE_SECRET
         # Pod's cgroup memory limit → DuckDB memory_limit (~80%) (#270).
         - name: POD_MEMORY_LIMIT
           valueFrom:
