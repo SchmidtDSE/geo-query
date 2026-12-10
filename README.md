@@ -291,6 +291,7 @@ pytest --cov=. tests/
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
+- `UPLOAD_READ_KEY_ID`, `UPLOAD_READ_SECRET` - a read-only key for the private tile bucket; setting it turns on `PUT /uploads` (see [Uploaded tables](#uploaded-tables)). `UPLOAD_MAX_BYTES` caps one upload (default 100 MB)
 - `TILE_NAME_KEY` - a secret mixed into tileset names, so a tile URL cannot be computed from its SQL (see [A private tile bucket](#a-private-tile-bucket))
 
 ### DuckDB Settings
@@ -353,6 +354,18 @@ The key is held only by connections that never run caller SQL: the build's write
 In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. The server refuses to start in this mode when the bucket is named `public-*` or no tile key is set, rather than start and fail every tile request.
 
 Tileset names are a hash of the SQL and options, so anyone who can guess the SQL can compute a tile URL. With `TILE_NAME_KEY` set, the hash is keyed with that secret and the URLs cannot be computed. Setting or changing it renames every tileset, so each is rebuilt once.
+
+### Uploaded tables
+
+An app can store a user's uploaded file once and have later queries read it by path, instead of sending the polygons or cells with every query (#586). This needs a private tile bucket, plus a read-only key for it in `UPLOAD_READ_KEY_ID` and `UPLOAD_READ_SECRET`.
+
+`PUT /uploads` takes a GeoJSON, GeoParquet or parquet file as the request body, with the caller's bearer token (an app's proxy adds it, as for every other route). The server converts the file to parquet and writes it to `s3://<tile bucket>/uploads/<token name>/<sha256 of the file>.parquet`. It answers with the path, the row count and the columns. The same file uploaded again returns the existing path without converting it. Queries read the file with `read_parquet('<path>')`.
+
+When the file has a geometry column, the parquet gains `h0`, `h8` and `h10` columns and is sorted by `h0`, so it joins to the hex datasets with partition pruning. A point keeps its geometry (as WKB) and gets the cells it falls in. A polygon becomes one row per res-10 cell whose centre it contains, with the feature's other columns, a `feature` number and a `part` number, and without its geometry. A part too small to contain a cell centre gets the cell at its centroid.
+
+Each caller's `query` connections get the read-only key, scoped to its own prefix, `uploads/<token name>/`. Any other path in the bucket, another caller's uploads or the tiles, uses the default credentials and is refused. Apps that share a token share a prefix, where a file can be found only by someone who already has it, since its name is its hash. An app that needs its uploads kept from other apps gets its own token.
+
+The file is parsed on a connection that holds no key and can read only the upload's temporary directory, with only GDAL's GeoJSON driver allowed. A separate connection, holding only the tile key scoped to `uploads/`, copies the result to the bucket. Uploads sit at the bucket root, not under a deployment's tile prefix, so one lifecycle rule (30 days on `uploads/`) covers every deployment sharing the bucket.
 
 ### Deploying private apps without a separate server
 

@@ -41,6 +41,8 @@ from contextlib import contextmanager
 
 import duckdb
 
+import uploads
+
 from dbconfig import (
     connect_config,
     disable_persistent_secrets_sql,
@@ -247,6 +249,14 @@ def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoi
             conn.sql(stmt)
         except Exception as e:
             print(f"⚠️ Granted source secret skipped: {type(e).__name__}", file=sys.stderr)
+    # The caller's own uploads (#586): a read-only key scoped to
+    # <UPLOAD_BASE>/<caller>/, so any other path in the bucket is refused.
+    stmt = uploads.read_secret_sql(grantee) if uploads.enabled() else None
+    if stmt:
+        try:
+            conn.sql(stmt)
+        except Exception as e:
+            print(f"⚠️ Upload read secret skipped: {type(e).__name__}", file=sys.stderr)
     # Last: no local file access for caller SQL (NRP incident 2026-11-06).
     lock_down(conn)
 
@@ -407,7 +417,8 @@ def _worker_main() -> None:
     req = json.loads(line)
     s3 = req.get("s3") or {}
     grantee = req.get("grantee") or ""
-    secrets = (s3.get("s3_key"), s3.get("s3_secret"), *granted_credentials(grantee))
+    secrets = (s3.get("s3_key"), s3.get("s3_secret"), *granted_credentials(grantee),
+               *uploads.read_credentials())
     try:
         check_credential_pair(s3.get("s3_key"), s3.get("s3_secret"))
         finish_connection(conn, grantee=grantee, **s3)

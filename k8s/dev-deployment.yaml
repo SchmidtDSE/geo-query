@@ -102,6 +102,19 @@ spec:
             secretKeyRef:
               name: rustfs-private-tiles-write
               key: TILE_WRITE_SECRET
+        # Uploaded tables (#586): PUT /uploads writes to uploads/<caller>/ in the
+        # same bucket, with the write key above. Query connections get this
+        # read-only key, scoped to their caller's own prefix.
+        - name: UPLOAD_READ_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-read
+              key: s3-key
+        - name: UPLOAD_READ_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: rustfs-private-tiles-read
+              key: s3-secret
         # Pod's cgroup memory limit → DuckDB memory_limit (~80%), so an oversized
         # query spills to /tmp instead of OOM-killing the replica and every
         # co-tenant query on it (#270).

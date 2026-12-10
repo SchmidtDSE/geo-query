@@ -281,6 +281,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # 4. ISOLATION ENGINE
 # -------------------------------------------------------------------------
 from s3config import granted_credentials, rewrite_sql_hrefs
+import uploads
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
 from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
@@ -351,7 +352,8 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
             grantee=CALLER_TOKEN.get())
     # No worker: this module was imported (tests, tools) rather than run as the
     # server, which always starts one. Run the same code in-process, unlimited.
-    secrets = (s3_key, s3_secret, *granted_credentials(CALLER_TOKEN.get()))
+    secrets = (s3_key, s3_secret, *granted_credentials(CALLER_TOKEN.get()),
+               *uploads.read_credentials())
     try:
         with get_isolated_db(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style, grantee=CALLER_TOKEN.get()) as db:
             return render_result(db.sql(sql_query), secrets)
@@ -498,6 +500,8 @@ from tiles.pyramid import (
 # healthy and then fail every tile request (#598). Refuse to start instead.
 if (_tile_bucket_problem := tile_bucket_problem()):
     raise SystemExit(_tile_bucket_problem)
+if (_upload_problem := uploads.problem()):
+    raise SystemExit(_upload_problem)
 
 
 # Module-level persistent connection for tile-serve GETs only: small reads of
@@ -1179,6 +1183,31 @@ def _start_memory_log() -> None:
     threading.Thread(target=loop, name="memory-log", daemon=True).start()
 
 
+async def _put_upload(request):
+    """PUT /uploads (#586): store the body, a GeoJSON, GeoParquet or parquet
+    file, as parquet in the caller's private upload prefix, and return
+    {path, rows, columns, existed}. Queries then read it with read_parquet(path).
+    Not an MCP tool: apps call it through their proxy, which adds the token."""
+    cap = uploads.max_upload_bytes()
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > cap:
+        return JSONResponse({"error": f"The upload is larger than {cap} bytes."}, status_code=413)
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > cap:
+            return JSONResponse({"error": f"The upload is larger than {cap} bytes."}, status_code=413)
+        chunks.append(chunk)
+    caller = CALLER_TOKEN.get()
+    try:
+        result = await anyio.to_thread.run_sync(uploads.store_upload, caller, b"".join(chunks))
+    except uploads.UploadError as e:
+        return JSONResponse({"error": str(e)}, status_code=e.status)
+    print(f"📦 upload [{CALLER.get()}] {result['path']} rows={result['rows']} "
+          f"bytes={size} existed={result['existed']}", file=sys.stderr)
+    return JSONResponse(result)
+
+
 async def _healthz(_request):
     # Async, no executor work — fails fast if uvicorn's event loop is starved
     # (e.g. a runaway DuckDB query saturating CPU/memory on the pod). That's the
@@ -1221,6 +1250,7 @@ if __name__ == "__main__":
     app.add_route("/healthz", _healthz, methods=["GET"])
     app.add_route("/readyz", _readyz, methods=["GET"])
     app.add_route("/version", _version, methods=["GET"])
+    app.add_route("/uploads", _put_upload, methods=["PUT"])
 
     _tokens = _auth_tokens()
     if os.environ.get("MCP_AUTH_TOKENS_DIR", "").strip() and not _MCP_AUTH_TOKENS:
@@ -1236,6 +1266,8 @@ if __name__ == "__main__":
     else:
         print("🔓 Auth disabled (no MCP_AUTH_TOKENS_DIR or MCP_AUTH_TOKEN)", file=sys.stderr)
     print(_describe_transport_security(_TRANSPORT_SECURITY), file=sys.stderr)
+    print(f"📦 Uploads: {uploads.upload_base()}/<caller>/" if uploads.enabled()
+          else "📦 Uploads off (no UPLOAD_READ_KEY_ID)", file=sys.stderr)
 
     QUERY_WORKER = WarmWorker(SETUP_SQL, EXTRA_EXTENSIONS)
     QUERY_WORKER.start()
