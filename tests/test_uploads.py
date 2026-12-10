@@ -214,3 +214,23 @@ class TestRoute:
         monkeypatch.setenv("UPLOAD_MAX_BYTES", "10")
         r = client.put("/uploads", content=geojson(POINT), headers={"Authorization": "Bearer tok-a"})
         assert r.status_code == 413
+
+
+class TestExists:
+    """On S3, glob() of an exact path raises on a 404 (seen on dev, #586)."""
+
+    class _Con:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def sql(self, _):
+            raise self.exc
+
+    def test_s3_404_means_absent(self):
+        e = duckdb.HTTPException("HTTP Error: HTTP HEAD error checking 's3://b/u/x.parquet' (HTTP 404 Not Found)")
+        assert uploads._exists(self._Con(e), "s3://b/u/x.parquet") is False
+
+    def test_other_http_errors_raise(self):
+        e = duckdb.HTTPException("HTTP Error: HTTP HEAD error (HTTP 403 Forbidden)")
+        with pytest.raises(duckdb.HTTPException):
+            uploads._exists(self._Con(e), "s3://b/u/x.parquet")
