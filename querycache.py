@@ -32,6 +32,13 @@ succeeded are kept, up to QUERY_CACHE_MAX_BYTES each.
 
 Keys. Entries are read and written on a connection that holds only the tile key
 and never runs caller SQL, like the tile marker connections (tiles/db.py).
+
+Failing open. The cache must never slow a query down by more than a moment. Its
+connection gives up on S3 after QUERY_CACHE_TIMEOUT seconds (default 2) with no
+retries, where DuckDB's defaults are 30 s and three retries. A failure other
+than "not there" (an outage, a timeout, refused credentials) turns the cache off
+on this replica for QUERY_CACHE_BACKOFF seconds (default 60): calls run their
+queries as if there were no cache, and nothing is read or written.
 """
 import hashlib
 import os
@@ -48,6 +55,8 @@ from s3config import sql_quote
 FORMAT = "1"
 _DEFAULT_TTL = 3600.0
 _DEFAULT_MAX_BYTES = 1024 * 1024
+_DEFAULT_TIMEOUT = 2.0
+_DEFAULT_BACKOFF = 60.0
 META_KEY = "geo-query/cache"
 
 # Statements other than a read, and words that change session state.
@@ -87,6 +96,51 @@ def max_bytes() -> int:
     except ValueError:
         return _DEFAULT_MAX_BYTES
     return value if value > 0 else _DEFAULT_MAX_BYTES
+
+
+def timeout() -> float:
+    raw = os.environ.get("QUERY_CACHE_TIMEOUT", "").strip()
+    try:
+        value = float(raw) if raw else _DEFAULT_TIMEOUT
+    except ValueError:
+        return _DEFAULT_TIMEOUT
+    return value if value > 0 else _DEFAULT_TIMEOUT
+
+
+def backoff() -> float:
+    raw = os.environ.get("QUERY_CACHE_BACKOFF", "").strip()
+    try:
+        value = float(raw) if raw else _DEFAULT_BACKOFF
+    except ValueError:
+        return _DEFAULT_BACKOFF
+    return max(value, 0.0)
+
+
+# Monotonic time until which the cache is off on this replica, after a failure.
+_off_until = 0.0
+_off_lock = threading.Lock()
+
+
+def _available() -> bool:
+    return time.monotonic() >= _off_until
+
+
+def _trip(what: str, e: Exception) -> None:
+    """Turn the cache off on this replica for backoff() seconds."""
+    global _off_until
+    with _off_lock:
+        already_off = not _available()
+        _off_until = time.monotonic() + backoff()
+    if not already_off:
+        # The type only: an S3 error can carry the key ID.
+        print(f"⚠️ query cache off for {backoff():g}s after a failed {what}: "
+              f"{type(e).__name__}", file=sys.stderr)
+
+
+def _absent_object(e: Exception) -> bool:
+    """True when the error says only that the entry does not exist."""
+    text = str(e)
+    return "404" in text or "Not Found" in text or "No files found" in text
 
 
 def _store():
@@ -137,7 +191,7 @@ def _owner(sql: str, caller: str) -> str:
 def key_for(sql: str, *, s3_key=None, s3_secret=None, s3_endpoint=None, s3_scope=None,
             s3_region=None, s3_url_style=None, caller: str = "") -> str | None:
     """The cache key for this call, or None when it is not cached."""
-    if not base() or s3_key or s3_secret:
+    if not base() or s3_key or s3_secret or not _available():
         return None
     if any(m in sql.lower() for m in _MUTABLE) or not is_read_only(sql):
         return None
@@ -170,6 +224,10 @@ def _connection() -> duckdb.DuckDBPyConnection:
             con.sql("SET enable_external_file_cache=false")
             con.sql("SET enable_http_metadata_cache=false")
             con.sql("SET enable_object_cache=false")
+            # Fail fast: a cache that waits on an unreachable store holds up
+            # every query behind it.
+            con.sql(f"SET http_timeout={max(1, round(timeout()))}")
+            con.sql("SET http_retries=0")
             if here.startswith("s3://"):
                 stmt = _store().secret_sql()
                 if stmt:
@@ -186,11 +244,16 @@ def lookup(key: str) -> tuple[str, float] | None:
     path = _path(key)
     if "://" not in path and not os.path.exists(path):
         return None
+    started = time.monotonic()
     try:
         row = first_row(_connection().cursor().sql(
             f"SELECT result, created_at FROM read_parquet('{sql_quote(path)}')"))
-    except Exception:
-        return None  # absent on S3 (404), or unreadable: a miss either way
+    except Exception as e:
+        # Absent (a 404) is an ordinary miss. Anything else, or an answer that
+        # took as long as the timeout, means the store is in trouble.
+        if not _absent_object(e) or time.monotonic() - started >= timeout():
+            _trip("lookup", e)
+        return None
     if row is None:
         return None
     age = time.time() - row[1]
@@ -213,7 +276,7 @@ def store(key: str, text: str) -> None:
             f"COPY (SELECT ?::VARCHAR AS result, ?::DOUBLE AS created_at) "
             f"TO '{sql_quote(_path(key))}' (FORMAT parquet)", [text, time.time()])
     except Exception as e:
-        print(f"⚠️ query cache: could not store {key[:12]}: {type(e).__name__}", file=sys.stderr)
+        _trip("store", e)
 
 
 def store_later(key: str, text: str) -> None:
