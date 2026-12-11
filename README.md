@@ -291,6 +291,7 @@ pytest --cov=. tests/
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
+- `QUERY_CACHE_TTL`, `QUERY_CACHE_MAX_BYTES` - lifetime (default 3600 s, `0` = off) and per-entry size cap (default 1 MiB) of the repeated-query cache, on only with a private tile bucket (see [Repeated queries](#repeated-queries))
 - `UPLOAD_READ_KEY_ID`, `UPLOAD_READ_SECRET` - a read-only key for the private tile bucket; setting it turns on `PUT /uploads` (see [Uploaded tables](#uploaded-tables)). `UPLOAD_MAX_BYTES` caps one upload (default 100 MB)
 - `TILE_NAME_KEY` - a secret mixed into tileset names, so a tile URL cannot be computed from its SQL (see [A private tile bucket](#a-private-tile-bucket))
 
@@ -366,6 +367,16 @@ When the file has a geometry column, the parquet gains `h0`, `h8` and `h10` colu
 Each caller's `query` connections get the read-only key, scoped to its own prefix, `uploads/<token name>/`. Any other path in the bucket, another caller's uploads or the tiles, uses the default credentials and is refused. Apps that share a token share a prefix, where a file can be found only by someone who already has it, since its name is its hash. An app that needs its uploads kept from other apps gets its own token.
 
 The file is parsed on a connection that holds no key and can read only the upload's temporary directory, with only GDAL's GeoJSON driver allowed. A separate connection, holding only the tile key scoped to `uploads/`, copies the result to the bucket. Uploads sit at the bucket root, not under a deployment's tile prefix, so one lifecycle rule (30 days on `uploads/`) covers every deployment sharing the bucket.
+
+### Repeated queries
+
+A report app sends the same opening SQL for every visitor. With a private tile bucket, the server keeps each successful read-only `query` result for an hour, so later identical calls answer at once instead of running again (#618). Entries are small parquet files at `<TILE_BUCKET_BASE>/query-cache/<key>.parquet`, read and written on a connection that holds only the tile key and never runs caller SQL. They are not kept in pod memory, since a repeated request seldom reaches the same replica.
+
+The key is a hash of the SQL, the `s3_endpoint`, `s3_scope`, `s3_region` and `s3_url_style` arguments, and the image's `GIT_SHA`. When the caller has private grants, or the SQL reads the upload store, the caller's token name is part of the key too, so such a result is served only to that caller.
+
+Only one SELECT, WITH or FROM statement is cached. It must not contain a write or a setting change, a function whose value changes between runs (`random()`, `now()`, sampling), `s3_key` or `s3_secret`, or a path in `s3://public-output`, whose files agents rewrite in place (#571). Errors are not cached. A cached result's text is unchanged; its `_meta` carries `geo-query/cache: {"hit": true, "age_seconds": N}`, which the model does not see, and the server log says `cached`.
+
+A catalog file rewritten in place is served its earlier result until the entry expires. Set `QUERY_CACHE_TTL` (seconds, default 3600; `0` turns the cache off) and `QUERY_CACHE_MAX_BYTES` (per entry, default 1 MiB). Expired entries are overwritten on the next miss; a lifecycle rule on `query-cache/` removes the rest.
 
 ### Deploying private apps without a separate server
 

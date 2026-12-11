@@ -10,7 +10,9 @@ import uvicorn
 import sys
 import anyio
 from contextlib import contextmanager
+from typing import Annotated
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 from rebinding import transport_security_from_env, describe as _describe_transport_security
 from mcp.shared.session import BaseSession
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -281,6 +283,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # 4. ISOLATION ENGINE
 # -------------------------------------------------------------------------
 from s3config import granted_credentials, rewrite_sql_hrefs
+import querycache
 import uploads
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
@@ -410,7 +413,7 @@ async def _query_tool(
     s3_region: str | None = None,
     s3_url_style: str | None = None,
     sql_query: str | None = None,
-) -> str:
+) -> Annotated[CallToolResult, str]:
     s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style = (
         _absent(v) for v in (s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style))
     # Both SQL tools advertise `sql` and silently accept `sql_query`, the name
@@ -419,6 +422,22 @@ async def _query_tool(
     sql_query = _absent(sql) or _absent(sql_query)
     if not sql_query:
         return "SQL Error: no query provided — pass the SQL as `sql`."
+    # A recent identical read-only query answers at once, without a slot (#618).
+    cache_key = querycache.key_for(
+        sql_query, s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
+        s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
+        caller=CALLER_TOKEN.get())
+    if cache_key:
+        hit = await anyio.to_thread.run_sync(querycache.lookup, cache_key)
+        if hit:
+            text, age = hit
+            print(f"⏱️ Query done [{CALLER.get()}] cached ({age:.0f}s old)", file=sys.stderr)
+            # The text is the original result; the marker is in _meta, which
+            # the model does not see, so benchmarks and debugging can tell.
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)],
+                structuredContent={"result": text},
+                _meta={querycache.META_KEY: {"hit": True, "age_seconds": round(age)}})
     enqueued = time.monotonic()
     stop = threading.Event()
 
@@ -433,6 +452,8 @@ async def _query_tool(
         # slot, which clients cannot see apart from network time (#519).
         print(f"⏱️ Query done [{CALLER.get()}] {outcome} in {time.monotonic() - started:.1f}s "
               f"(waited {started - enqueued:.1f}s for a slot)", file=sys.stderr)
+        if cache_key and outcome == "ok":
+            querycache.store_later(cache_key, result)
         return result
 
     # With workers, a cancelled request (the client went away) stops waiting at
