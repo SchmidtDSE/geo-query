@@ -62,7 +62,7 @@ spec:
                     values: ["us-west"]
       containers:
       - name: server
-        image: ghcr.io/schmidtdse/geo-query:v0.14.0@sha256:a8cdd984dea1689ff3f41851f8b51ecf17d6b347e7fb280a89e4d30cc1f2d18c
+        image: ghcr.io/schmidtdse/geo-query:v0.15.0@sha256:75095b39e543eae04de6723b1b3ba407ca09987ca426a33505de0e7c8a4720c4
         imagePullPolicy: IfNotPresent
         env:
         # Release identity is supplied HERE, not baked into the image (#413). The
@@ -73,7 +73,7 @@ spec:
         # the image's own value is the commit it was built from, which stays correct
         # through a retag.
         - name: APP_VERSION
-          value: "v0.14.0"
+          value: "v0.15.0"
         # NRP Ceph is read through the internal RGW, the server's default
         # (rook-ceph-rgw-nautiluss3.rook, plain http). The egress NetworkPolicy
         # (geo-workflows-networkpolicy.yaml) allows port 80 for it.
