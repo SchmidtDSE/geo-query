@@ -402,23 +402,23 @@ def _absent(value: str | None) -> str | None:
 
 
 async def _query_tool(
-    sql_query: str | None = None,
+    sql: str | None = None,
     s3_key: str | None = None,
     s3_secret: str | None = None,
     s3_endpoint: str | None = None,
     s3_scope: str | None = None,
     s3_region: str | None = None,
     s3_url_style: str | None = None,
-    sql: str | None = None,
+    sql_query: str | None = None,
 ) -> str:
     s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style = (
         _absent(v) for v in (s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style))
-    # Accept `sql` as an alias for `sql_query`. register_hex_tiles's required param
-    # is `sql`, so in a hex workflow models reuse that name here and eat an
-    # avoidable rejection+retry (#321). Whichever name arrives, run the query.
-    sql_query = _absent(sql_query) or _absent(sql)
+    # Both SQL tools advertise `sql` and silently accept `sql_query`, the name
+    # `query` used to advertise, so older clients and prompts keep working
+    # (#321, #432). Whichever name arrives, run the query.
+    sql_query = _absent(sql) or _absent(sql_query)
     if not sql_query:
-        return "SQL Error: no query provided — pass the SQL as `sql_query` (the alias `sql` is also accepted)."
+        return "SQL Error: no query provided — pass the SQL as `sql`."
     enqueued = time.monotonic()
     stop = threading.Event()
 
@@ -464,6 +464,18 @@ mcp.tool(name="query", description=query.__doc__)(_query_tool)
 MODEL_HIDDEN_ARGS = ("s3_key", "s3_secret")
 for _arg in MODEL_HIDDEN_ARGS:
     mcp._tool_manager.get_tool("query").parameters["properties"].pop(_arg, None)
+
+
+def _advertise_sql_only(tool_name: str) -> None:
+    """Advertise one SQL argument, `sql`, as required (#432). `sql_query` stays
+    in the signature as a silent alias: validation uses the argument model, so
+    clients that still send it keep working."""
+    params = mcp._tool_manager.get_tool(tool_name).parameters
+    params["properties"].pop("sql_query", None)
+    params["required"] = ["sql"] + [r for r in params.get("required", []) if r not in ("sql", "sql_query")]
+
+
+_advertise_sql_only("query")
 
 # -------------------------------------------------------------------------
 # 8b. TILE ENDPOINT — dynamic MVT for H3 hex visualization (see issue #4)
@@ -890,14 +902,12 @@ async def _register_hex_tiles_tool(
     # S3 marker I/O + bounded inline build-wait block /healthz and every other
     # request (#176). Offload it to a worker thread so the loop stays free.
     #
-    # Accept `sql_query` as an alias for `sql` — the mirror of the alias `query`
-    # accepts (#321) — so the two SQL tools agree on either name and models don't
-    # eat a retry when they carry one name over from the other tool.
-    sql = sql or sql_query
+    # `sql_query` is a silent alias, as on `query` (#321, #432).
+    sql = _absent(sql) or _absent(sql_query)
     if not sql:
         return {
             "status": "failed",
-            "error": "no query provided — pass the SQL as `sql` (the alias `sql_query` is also accepted).",
+            "error": "no query provided — pass the SQL as `sql`.",
         }
     return await anyio.to_thread.run_sync(
         register_hex_tiles, sql, agg, finest_res, min_res, zoom_offset, color_scale, layer_style
@@ -912,6 +922,7 @@ _register_hex_tiles_tool.__name__ = "register_hex_tiles"
 mcp.tool(name="register_hex_tiles", description=register_hex_tiles.__doc__)(
     _register_hex_tiles_tool
 )
+_advertise_sql_only("register_hex_tiles")
 
 
 _STATUS_POLL_MAX_WAIT_SECONDS = 60
