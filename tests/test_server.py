@@ -806,7 +806,7 @@ class TestTileRouteMounted:
         # s3_key and s3_secret are accepted (a proxy may inject them) but not
         # advertised: the model never passes keys.
         assert sorted(tools["query"].inputSchema["properties"]) == [
-            "s3_endpoint", "s3_region", "s3_scope", "s3_url_style", "sql", "sql_query",
+            "s3_endpoint", "s3_region", "s3_scope", "s3_url_style", "sql",
         ]
         assert "pass s3_key, s3_secret" not in tools["query"].description
 
@@ -834,9 +834,21 @@ class TestTileRouteMounted:
         async_result = anyio.run(server._query_tool, sql)
         assert async_result == sync_result
 
-    def test_query_tool_accepts_sql_alias(self):
-        """query accepts `sql` as an alias for `sql_query` — register_hex_tiles's
-        param name — so models don't eat a retry when they carry it over (#321)."""
+    def test_sql_tools_advertise_only_sql(self):
+        """Both SQL tools advertise one required argument, `sql`; `sql_query` is
+        accepted but not advertised (#432)."""
+        from server import mcp
+        import anyio
+        tools = {t.name: t for t in anyio.run(mcp.list_tools)}
+        for name in ("query", "register_hex_tiles"):
+            schema = tools[name].inputSchema
+            assert "sql" in schema["properties"], name
+            assert "sql_query" not in schema["properties"], name
+            assert "sql" in schema.get("required", []), name
+
+    def test_query_tool_accepts_sql_query_alias(self):
+        """query still accepts `sql_query`, the name it used to advertise, so
+        older clients and prompts keep working (#321, #432)."""
         import anyio, server
         via_alias = anyio.run(
             lambda: server._query_tool(sql="SELECT 1 AS one")
@@ -880,7 +892,7 @@ class TestTileRouteMounted:
         """Neither name supplied → a clear error, not an unhandled TypeError."""
         import anyio, server
         result = anyio.run(lambda: server._query_tool())
-        assert "SQL Error" in result and "sql_query" in result
+        assert "SQL Error" in result and "`sql`" in result
 
     def test_register_hex_tiles_accepts_sql_query_alias(self):
         """register_hex_tiles accepts `sql_query` as an alias for `sql` — the

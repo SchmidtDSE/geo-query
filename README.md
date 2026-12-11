@@ -236,7 +236,7 @@ If every pod's imageID matches the pinned digest, prod is current and consistent
 
 ### Tools
 
-- `query(sql_query, s3_endpoint?, s3_scope?, s3_region?, s3_url_style?)` - Execute DuckDB SQL against S3 parquet files. It also accepts `s3_key` and `s3_secret` from a server-side proxy, but does not offer them to the model (see Private S3 data).
+- `query(sql, s3_endpoint?, s3_scope?, s3_region?, s3_url_style?)` - Execute DuckDB SQL against S3 parquet files. It also accepts `s3_key` and `s3_secret` from a server-side proxy, but does not offer them to the model (see Private S3 data). The old argument name `sql_query` is still accepted.
 
 Dataset discovery is not part of this server (#528). Clients find datasets, paths and column schemas with their own STAC tools (glen answers `get_schema` and `get_stac_details` in the browser) or from the [public STAC catalog](https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json). `query` and `register_hex_tiles` accept the catalog's published https paths as-is and read them as `s3://`.
 
@@ -314,7 +314,7 @@ The server makes the injected keys a DuckDB secret for that query only, then des
 
 ```json
 { "tool": "query", "arguments": {
-    "sql_query": "SELECT * FROM read_parquet('s3://my-private-bucket/data/**') LIMIT 10",
+    "sql": "SELECT * FROM read_parquet('s3://my-private-bucket/data/**') LIMIT 10",
     "s3_key": "YOUR_ACCESS_KEY_ID",
     "s3_secret": "YOUR_SECRET_ACCESS_KEY",
     "s3_endpoint": "minio.example.org"
