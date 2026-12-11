@@ -378,6 +378,8 @@ Only one SELECT, WITH or FROM statement is cached. It must not contain a write o
 
 A catalog file rewritten in place is served its earlier result until the entry expires. Set `QUERY_CACHE_TTL` (seconds, default 3600; `0` turns the cache off) and `QUERY_CACHE_MAX_BYTES` (per entry, default 1 MiB). `QUERY_CACHE_EPOCH` is part of every key: change it to drop every entry at once, for example after rewriting a source file. A deployment whose apps have few visits a day can set a longer TTL; schmidtdse uses a day. Expired entries are overwritten on the next miss; a lifecycle rule on `query-cache/` removes the rest.
 
+The cache fails open. Its connection gives up on S3 after `QUERY_CACHE_TIMEOUT` seconds (default 2) with no retries. A failure other than a missing entry (an outage, a timeout, refused credentials) turns the cache off on that replica for `QUERY_CACHE_BACKOFF` seconds (default 60), and queries run as if there were no cache. A store outage, such as the weekly rustfs restart, so costs each replica at most one slow lookup a minute.
+
 ### Deploying private apps without a separate server
 
 Rather than maintaining a forked server deployment per app, private geo-agent apps can share the public MCP server endpoint, with a server-side proxy adding their credentials to each call. This reduces idle deployments and ensures all apps benefit from server improvements automatically. Like every app, they still need a bearer token for the endpoint, held server-side (see [Authentication](#authentication)).

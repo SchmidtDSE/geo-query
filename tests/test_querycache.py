@@ -145,3 +145,57 @@ class TestEntries:
         assert querycache.lookup(key) is None
         querycache.store(key, "x" * 10)
         assert querycache.lookup(key)[0] == "x" * 10
+
+
+class TestFailOpen:
+    """A store in trouble turns the cache off for a while; it never holds up
+    queries (glen-ops, v0.15.1 review)."""
+
+    @pytest.fixture(autouse=True)
+    def reset(self, monkeypatch):
+        monkeypatch.setattr(querycache, "_off_until", 0.0)
+
+    def _failing_connection(self, monkeypatch, message):
+        class Boom:
+            def cursor(self):
+                return self
+
+            def sql(self, *_):
+                raise RuntimeError(message)
+
+            execute = sql
+        monkeypatch.setattr(querycache, "_connection", lambda: Boom())
+
+    def test_outage_turns_the_cache_off(self, local_cache, monkeypatch):
+        key = querycache.key_for(SQL)
+        querycache.store(key, "result")
+        self._failing_connection(monkeypatch, "HTTP Error: Could not establish connection")
+        assert querycache.lookup(key) is None
+        # Off: no key, so the tool neither reads nor writes the store.
+        assert querycache.key_for(SQL) is None
+
+    def test_a_404_is_only_a_miss(self, local_cache, monkeypatch):
+        monkeypatch.setenv("QUERY_CACHE_BASE", "s3://private-x/query-cache")
+        self._failing_connection(monkeypatch, "HTTP Error: HTTP HEAD error checking "
+                                 "'s3://private-x/query-cache/k.parquet' (HTTP 404 Not Found)")
+        assert querycache.lookup("k") is None
+        assert querycache.key_for(SQL) is not None
+
+    def test_failed_store_turns_the_cache_off(self, local_cache, monkeypatch):
+        self._failing_connection(monkeypatch, "HTTP Error: 503 Slow Down")
+        querycache.store(querycache.key_for(SQL), "result")
+        assert querycache.key_for(SQL) is None
+
+    def test_back_on_after_the_backoff(self, local_cache, monkeypatch):
+        monkeypatch.setenv("QUERY_CACHE_BACKOFF", "0")
+        self._failing_connection(monkeypatch, "HTTP Error: timeout")
+        querycache.lookup("k")
+        assert querycache.key_for(SQL) is not None
+
+    def test_connection_fails_fast(self, local_cache, monkeypatch):
+        monkeypatch.setattr(querycache, "_con", None)
+        monkeypatch.setenv("QUERY_CACHE_TIMEOUT", "2")
+        con = querycache._connection()
+        settings = dict(con.sql("SELECT name, value FROM duckdb_settings() "
+                                "WHERE name IN ('http_timeout', 'http_retries')").fetchall())
+        assert settings == {"http_timeout": "2", "http_retries": "0"}
