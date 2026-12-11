@@ -834,6 +834,45 @@ class TestTileRouteMounted:
         async_result = anyio.run(server._query_tool, sql)
         assert async_result == sync_result
 
+    def test_query_tool_serves_a_repeated_query_from_the_cache(self, monkeypatch, tmp_path):
+        """A second identical read-only call returns the first result, marked as
+        cached in _meta only; the text the model sees is the same (#618)."""
+        import anyio, querycache, server
+        from mcp.types import CallToolResult
+        monkeypatch.setenv("QUERY_CACHE_BASE", str(tmp_path / "cache"))
+        monkeypatch.delenv("QUERY_CACHE_TTL", raising=False)
+        monkeypatch.setattr(querycache, "store_later", querycache.store)
+        sql = "SELECT 42 AS answer"
+        first = anyio.run(lambda: server._query_tool(sql=sql))
+        assert isinstance(first, str) and "42" in first
+        second = anyio.run(lambda: server._query_tool(sql=sql))
+        assert isinstance(second, CallToolResult)
+        assert second.content[0].text == first
+        assert second.structuredContent == {"result": first}
+        assert second.meta[querycache.META_KEY]["hit"] is True
+        # Through the tool manager too: the result validates against the
+        # unchanged output schema.
+        out = anyio.run(lambda: server.mcp.call_tool("query", {"sql": sql}))
+        assert out.content[0].text == first
+
+    def test_query_tool_does_not_cache_errors(self, monkeypatch, tmp_path):
+        import anyio, querycache, server
+        monkeypatch.setenv("QUERY_CACHE_BASE", str(tmp_path / "cache"))
+        monkeypatch.setattr(querycache, "store_later", querycache.store)
+        sql = "SELECT no_such_column FROM (SELECT 1 AS x)"
+        assert anyio.run(lambda: server._query_tool(sql=sql)).startswith("SQL Error")
+        assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), str)
+
+    def test_query_output_schema_is_unchanged(self):
+        """Returning a CallToolResult on a cache hit must not change the
+        advertised output schema: {"result": string}."""
+        from server import mcp
+        import anyio
+        tools = {t.name: t for t in anyio.run(mcp.list_tools)}
+        schema = tools["query"].outputSchema
+        assert schema["properties"] == {"result": {"title": "Result", "type": "string"}}
+        assert schema["required"] == ["result"]
+
     def test_sql_tools_advertise_only_sql(self):
         """Both SQL tools advertise one required argument, `sql`; `sql_query` is
         accepted but not advertised (#432)."""

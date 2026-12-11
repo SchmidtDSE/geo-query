@@ -108,6 +108,13 @@ spec:
         # that never run caller SQL. A caller with granted sources and no
         # TILE_STORES entry gets its own prefix here. Use the public host: the
         # in-cluster rustfs address times out from app namespaces.
+        # Repeated-query cache (#618), in the tile bucket below. A day, not
+        # the default hour: coasts has ~15 readers and few visits a day. Change
+        # QUERY_CACHE_EPOCH to drop every entry, e.g. after a source rewrite.
+        - name: QUERY_CACHE_TTL
+          value: "86400"
+        - name: QUERY_CACHE_EPOCH
+          value: "1"
         - name: TILE_BUCKET_BASE
           value: "s3://private-tiles"
         - name: TILE_BUCKET_PRIVATE
