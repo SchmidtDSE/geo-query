@@ -90,14 +90,18 @@ spec:
           value: /etc/mcp-tokens
         # Private tile bucket (#594) on NRP rustfs, this namespace's own. The
         # write key (rustfs-private-tiles-write, this bucket only) goes only on
-        # connections that never run caller SQL. Use the public host: the
-        # in-cluster rustfs address times out from app namespaces.
+        # connections that never run caller SQL.
         - name: TILE_BUCKET_BASE
           value: "s3://private-tiles-geo-workflows"
         - name: TILE_BUCKET_PRIVATE
           value: "1"
+        # In-cluster rustfs (plain http, path-style): ~4 ms a request against
+        # ~100 ms through the public host (glen-ops#393). The egress policy
+        # admits only this pod's port 9000.
         - name: TILE_WRITE_ENDPOINT
-          value: "rustfs.nrp-nautilus.io"
+          value: "rustfs-s3.boettiger-lab.svc.cluster.local:80"
+        - name: TILE_WRITE_USE_SSL
+          value: "false"
         - name: TILE_WRITE_KEY_ID
           valueFrom:
             secretKeyRef:
