@@ -59,7 +59,10 @@ _VOLATILE = re.compile(
     r"current_time|current_timestamp|get_current_time|get_current_timestamp|localtime|"
     r"localtimestamp|transaction_timestamp|nextval|currval|sample|tablesample)\b", re.IGNORECASE)
 _READ_START = re.compile(r"(select|with|from)\b|\(", re.IGNORECASE)
-_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+# String literals, quoted identifiers and comments, matched in one left-to-right
+# pass so a quote inside a comment or `--` inside a string is read correctly.
+# What they hold cannot run, so they are blanked before the checks below.
+_INERT = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
 # Sources that are rewritten in place: a result from them may be stale at once.
 _MUTABLE = ("public-output",)
 # Results that are not a successful query (queryworker's messages).
@@ -108,9 +111,10 @@ def base() -> str:
 def is_read_only(sql: str) -> bool:
     """True for one statement that only reads and gives the same answer each run.
 
-    Conservative: a word like `set` in a string literal or a column called
-    `load` makes the query uncached, which costs only the cache."""
-    text = _COMMENTS.sub(" ", sql).strip().rstrip(";").strip()
+    Conservative: an unquoted column called `load` or `sample` makes the query
+    uncached, which costs only the cache. Words and semicolons inside string
+    literals, quoted identifiers and comments are ignored."""
+    text = _INERT.sub(" ", sql).strip().rstrip(";").strip()
     if not text or ";" in text or not _READ_START.match(text):
         return False
     return not (_NOT_READ.search(text) or _VOLATILE.search(text))

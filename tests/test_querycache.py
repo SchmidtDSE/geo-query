@@ -25,6 +25,9 @@ class TestWhatIsCached:
         "FROM read_parquet('s3://public-x/y.parquet') LIMIT 5",
         "(SELECT 1) UNION ALL (SELECT 2)",
         "SELECT land_use, sum(area) FROM t GROUP BY land_use",
+        # Semicolons and keywords inside literals, identifiers and comments.
+        "-- wetland types; each feature's acres\nSELECT 'FEMA; set aside' AS label, \"load\" FROM t",
+        "SELECT '-- not a comment; really' AS s /* now(); drop */",
     ])
     def test_reads(self, sql):
         assert querycache.is_read_only(sql)
@@ -38,6 +41,8 @@ class TestWhatIsCached:
         "SELECT now()",
         "SELECT * FROM t USING SAMPLE 10",  # sampling: not the same answer each run
         "DESCRIBE SELECT 1",
+        "SELECT 'a;b'; DROP TABLE t",
+        "SELECT 1 -- trailing'\n; SELECT 2",
         "",
     ])
     def test_not_reads(self, sql):
