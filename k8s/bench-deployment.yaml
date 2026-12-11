@@ -90,6 +90,10 @@ spec:
         # bucket (#594), and only this server reads it.
         - name: MCP_AUTH_PUBLIC_TILES
           value: "true"
+        # No repeated-query cache (#618): a benchmark question asked again
+        # within the hour would come back in ~0 s and skew the latency numbers.
+        - name: QUERY_CACHE_TTL
+          value: "0"
         # Private tile bucket (#594), shared with prod and dev under its own
         # prefix. The write key goes only on connections that never run caller SQL.
         - name: TILE_BUCKET_BASE
