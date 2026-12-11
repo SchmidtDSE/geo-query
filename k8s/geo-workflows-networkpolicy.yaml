@@ -41,6 +41,20 @@ spec:
       protocol: UDP
     - port: 53
       protocol: TCP
+  # The lab's rustfs on NRP (boettiger-lab/rustfs), in-cluster: the private
+  # tile bucket, the query cache and uploads (#594, #618, #586). Only that
+  # pod's S3 port; every other in-cluster address stays closed. Its own policy
+  # (boettiger-lab, glen-ops#393) admits this namespace.
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: boettiger-lab
+      podSelector:
+        matchLabels:
+          k8s-app: rustfs
+    ports:
+    - port: 9000
+      protocol: TCP
   # http(s) to public addresses only: internal RGW (port 80, see above),
   # NRP Ceph's external host, source.coop on AWS, the STAC catalog and
   # https:// reads in queries.
