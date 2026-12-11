@@ -20,7 +20,9 @@ The key is a hash of:
   s3_scope, s3_region, s3_url_style);
 - the caller's token name, when the caller has private grants (#583) or the SQL
   reads the upload store (#586), so such a result is served only to that caller;
-- the image's GIT_SHA, so a new build never serves an older build's rendering.
+- the image's GIT_SHA, so a new build never serves an older build's rendering;
+- QUERY_CACHE_EPOCH, which an operator changes to drop every entry at once,
+  for example after rewriting a source file in place.
 
 What is cached: a single SELECT (or WITH / FROM) statement that names no
 statement that writes or changes state, calls no function whose value changes
@@ -139,7 +141,8 @@ def key_for(sql: str, *, s3_key=None, s3_secret=None, s3_endpoint=None, s3_scope
         return None
     if any(m in sql.lower() for m in _MUTABLE) or not is_read_only(sql):
         return None
-    parts = [FORMAT, os.environ.get("GIT_SHA", "unknown"), sql, s3_endpoint or "",
+    parts = [FORMAT, os.environ.get("GIT_SHA", "unknown"),
+             os.environ.get("QUERY_CACHE_EPOCH", "").strip(), sql, s3_endpoint or "",
              s3_scope or "", s3_region or "", s3_url_style or "", _owner(sql, caller)]
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 

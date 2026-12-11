@@ -12,7 +12,7 @@ SQL = "SELECT count(*) FROM read_parquet('s3://public-ca30x30/hex/**') WHERE h0 
 @pytest.fixture
 def local_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("QUERY_CACHE_BASE", str(tmp_path / "cache"))
-    for var in ("QUERY_CACHE_TTL", "QUERY_CACHE_MAX_BYTES", "S3_SOURCES", "UPLOAD_BASE"):
+    for var in ("QUERY_CACHE_TTL", "QUERY_CACHE_MAX_BYTES", "QUERY_CACHE_EPOCH", "S3_SOURCES", "UPLOAD_BASE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("GIT_SHA", "abc123")
     return tmp_path / "cache"
@@ -87,6 +87,11 @@ class TestKey:
     def test_build_changes_the_key(self, local_cache, monkeypatch):
         before = querycache.key_for(SQL)
         monkeypatch.setenv("GIT_SHA", "def456")
+        assert querycache.key_for(SQL) != before
+
+    def test_epoch_changes_the_key(self, local_cache, monkeypatch):
+        before = querycache.key_for(SQL)
+        monkeypatch.setenv("QUERY_CACHE_EPOCH", "2")
         assert querycache.key_for(SQL) != before
 
     def test_callers_without_grants_share(self, local_cache):

@@ -291,7 +291,7 @@ pytest --cov=. tests/
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
-- `QUERY_CACHE_TTL`, `QUERY_CACHE_MAX_BYTES` - lifetime (default 3600 s, `0` = off) and per-entry size cap (default 1 MiB) of the repeated-query cache, on only with a private tile bucket (see [Repeated queries](#repeated-queries))
+- `QUERY_CACHE_TTL`, `QUERY_CACHE_MAX_BYTES`, `QUERY_CACHE_EPOCH` - lifetime (default 3600 s, `0` = off), per-entry size cap (default 1 MiB) and invalidation value of the repeated-query cache, on only with a private tile bucket (see [Repeated queries](#repeated-queries))
 - `UPLOAD_READ_KEY_ID`, `UPLOAD_READ_SECRET` - a read-only key for the private tile bucket; setting it turns on `PUT /uploads` (see [Uploaded tables](#uploaded-tables)). `UPLOAD_MAX_BYTES` caps one upload (default 100 MB)
 - `TILE_NAME_KEY` - a secret mixed into tileset names, so a tile URL cannot be computed from its SQL (see [A private tile bucket](#a-private-tile-bucket))
 
@@ -376,7 +376,7 @@ The key is a hash of the SQL, the `s3_endpoint`, `s3_scope`, `s3_region` and `s3
 
 Only one SELECT, WITH or FROM statement is cached. It must not contain a write or a setting change, a function whose value changes between runs (`random()`, `now()`, sampling), `s3_key` or `s3_secret`, or a path in `s3://public-output`, whose files agents rewrite in place (#571). Errors are not cached. A cached result's text is unchanged; its `_meta` carries `geo-query/cache: {"hit": true, "age_seconds": N}`, which the model does not see, and the server log says `cached`.
 
-A catalog file rewritten in place is served its earlier result until the entry expires. Set `QUERY_CACHE_TTL` (seconds, default 3600; `0` turns the cache off) and `QUERY_CACHE_MAX_BYTES` (per entry, default 1 MiB). Expired entries are overwritten on the next miss; a lifecycle rule on `query-cache/` removes the rest.
+A catalog file rewritten in place is served its earlier result until the entry expires. Set `QUERY_CACHE_TTL` (seconds, default 3600; `0` turns the cache off) and `QUERY_CACHE_MAX_BYTES` (per entry, default 1 MiB). `QUERY_CACHE_EPOCH` is part of every key: change it to drop every entry at once, for example after rewriting a source file. A deployment whose apps have few visits a day can set a longer TTL; schmidtdse uses a day. Expired entries are overwritten on the next miss; a lifecycle rule on `query-cache/` removes the rest.
 
 ### Deploying private apps without a separate server
 
