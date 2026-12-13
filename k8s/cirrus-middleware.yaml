@@ -16,6 +16,7 @@ spec:
     accessControlAllowMethods:
       - GET
       - POST
+      - PUT
       - OPTIONS
     accessControlAllowHeaders:
       - DNT
