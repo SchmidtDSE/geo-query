@@ -2,42 +2,42 @@
 
 This page describes where the project is heading. Items here are **directions, not
 commitments** — the [Quick Start](./quickstart) and [Architecture](./architecture) pages
-describe what the server does *today* (DuckDB SQL over Parquet on S3, H3 spatial indexing,
-STAC-driven discovery). The roadmap is the bridge from that proven core toward the broader
+describe what the server does *today*: DuckDB SQL over Parquet on S3 with H3 spatial
+indexing. The roadmap is the bridge from that proven core toward the broader
 [vision](./vision).
 
-## Beyond tables: array data via Zarr
+## Geospatial array data
 
-Today the server queries **tabular** cloud-native data (Parquet) through DuckDB. A growing
-share of science data is **array** data — gridded rasters, imaging stacks, multidimensional
-cubes — for which [Zarr](https://zarr.dev) and xarray are the cloud-native standard. We aim
-to extend the server so an agent can discover and query Zarr arrays through the same
-STAC-grounded interface it uses for tables, without leaving the cloud-native path.
+Today the server queries **tabular** cloud-native data (Parquet) through DuckDB. Gridded
+geospatial data such as rasters and climate cubes is often stored as
+[Zarr](https://zarr.dev). These data reach the server today by conversion: the
+[geo-workflows](https://github.com/SchmidtDSE/geo-workflows) pipelines turn them into H3 hex
+GeoParquet, which the server queries like any other table. Querying geospatial Zarr directly,
+for example through a DuckDB Zarr reader, is a possible later direction.
 
-This matters most for the **life sciences**, where spatially-resolved assays — spatial
-transcriptomics, whole-slide microscopy, 3D-genome imaging — are natively array-shaped and
-arrive at terabyte scale. Conventions like OME-Zarr and AnnData already point the way; the
-missing piece is the agentic layer that makes them reachable.
+Non-geospatial arrays, such as OME-Zarr imaging and AnnData from the life sciences, are
+outside this server's scope. A sister project will serve them.
 
-## Hardware-accelerated engines (Polars / GPU)
+## Hardware-accelerated engines
 
 The server confines agents to **validated cloud-native engines**. DuckDB on CPU is the
-engine today. A working GPU-accelerated prototype —
-[`mcp-gpu-data-server`](https://github.com/boettiger-lab/mcp-gpu-data-server), built on
-Polars / cuDF with KvikIO for fast S3 reads and partition pruning — already exists and is
-being benchmarked head-to-head against this CPU server
-([tracked in issue #42](https://github.com/SchmidtDSE/geo-query/issues/42)).
-Early findings are nuanced: S3-I/O-bound queries favor CPU, while compute-heavy queries on
-already-loaded data favor GPU. The goal is to let an agent transparently use whichever
-engine fits the query, all behind the same MCP interface.
+engine today. A GPU prototype built on Polars and cuDF,
+[`mcp-gpu-data-server`](https://github.com/boettiger-lab/mcp-gpu-data-server), was
+benchmarked against this server on the same node and storage. DuckDB was faster on every
+query measured, for example 10 s against 120 to 205 s, because it reads only the columns a
+query needs while the GPU path downloads whole files. The record is in
+[`benchmarks/gpu-vs-cpu.md`](https://github.com/SchmidtDSE/geo-query/blob/main/benchmarks/gpu-vs-cpu.md).
+Adding a GPU engine as an optional backend chosen at deploy time is tracked in
+[issue #227](https://github.com/SchmidtDSE/geo-query/issues/227).
 
 ## Broader domains
 
-The architecture is **domain-agnostic** — any data with a tabular or array structure and an
-indexable dimension fits the same pattern. Proven first at earth-observation scale, the
-work is being extended to the life sciences in collaboration with a lab that co-developed
-image-based spatial transcriptomics. As the [vision](./vision) describes, the aim is a
-single agentic interface to the cloud-native stack across scientific domains.
+The architecture does not depend on the domain. Any data with a tabular structure and an
+indexable dimension fits the same pattern. This server stays focused on geospatial data.
+Work in the life sciences, with a lab that co-developed image-based spatial
+transcriptomics, belongs to a sister project built on the same pattern. As the
+[vision](./vision) describes, the aim is a single agentic interface to the cloud-native
+stack across scientific domains.
 
 ## Smaller, more open models
 
