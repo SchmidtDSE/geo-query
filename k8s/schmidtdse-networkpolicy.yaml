@@ -53,6 +53,7 @@ spec:
           - tpl-cities
           - tpl-internal
           - utah-public-lands
+          - wallacea-internal
           # The idle-routing proxy in schmidtdse-proxy.yaml (#551).
           - duckdb-mcp-proxy
     ports:
