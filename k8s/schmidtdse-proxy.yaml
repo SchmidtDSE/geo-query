@@ -189,6 +189,7 @@ spec:
           - tpl-cities
           - tpl-internal
           - utah-public-lands
+          - wallacea-internal
     ports:
     - port: 8000
       protocol: TCP
