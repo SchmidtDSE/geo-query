@@ -2,7 +2,7 @@
 
 **[Documentation](https://schmidtdse.github.io/geo-query/)** · **[The bigger picture](https://schmidtdse.github.io/geo-query/guide/vision)**
 
-An open [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects AI agents to cloud-native data: it grounds the agent in [STAC](https://stacspec.org/) metadata so it finds the right dataset and reads its schema, and confines it to validated cloud-native engines so it queries terabyte-scale data over S3 without downloading it, misreading it, or silently failing at scale. Today it serves SQL over Parquet via DuckDB with H3 spatial indexing; see the [roadmap](https://schmidtdse.github.io/geo-query/guide/roadmap) for geospatial arrays and hardware-accelerated engines.
+An open [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects AI agents to cloud-native data. It confines the agent to validated cloud-native engines, so it queries terabyte-scale data over S3 without downloading it, misreading it, or silently failing at scale. The agent finds datasets and their schemas in [STAC](https://stacspec.org/) metadata through its own catalog tool, and the server's guidance has it use those paths as published. Today it serves SQL over Parquet via DuckDB with H3 spatial indexing; see the [roadmap](https://schmidtdse.github.io/geo-query/guide/roadmap) for geospatial arrays and hardware-accelerated engines.
 
 It is one of three open-source components — with [data-workflows](https://boettiger-lab.github.io/data-workflows/) (which produces the AI-ready data and metadata) and [jupyter-geoagent](https://jupyter-geoagent.readthedocs.io/) — that together make the cloud-native stack reachable by the AI tools researchers already use. Runs locally for sensitive data or on autoscaling Kubernetes for scale.
 
@@ -97,8 +97,8 @@ configuration, restart Claude Desktop.
 - **H3 Geospatial Indexing**: Efficient spatial operations using Uber's H3 hexagonal grid system
 - **Isolated Execution**: Each query runs in a fresh DuckDB instance for security
 - **Stateless HTTP Mode**: Fully horizontally scalable for cloud deployment
-- **Rich Dataset Catalog**: Access to 10+ curated environmental and biodiversity datasets
-- **MCP Resources & Prompts**: Browse datasets and get query guidance through MCP protocol
+- **Curated datasets**: Reads 10+ curated environmental and biodiversity datasets, found through their STAC catalog
+- **MCP prompt**: Query guidance through the `geospatial-analyst` prompt
 
 ## Available Datasets
 
@@ -114,7 +114,7 @@ The example configuration provides access to the following datasets via S3:
 8. **iNaturalist** - Species occurrence range maps
 9. **Corruption Index 2024** - Transparency International data
 
-Datasets are discovered dynamically from the STAC catalog via the `list_datasets` and `get_dataset` tools.
+Clients find these datasets, their paths and their columns in the [public STAC catalog](https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json) with their own STAC tools; the server has no discovery tools (#528).
 
 
 ## Local Development
