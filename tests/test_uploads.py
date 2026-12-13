@@ -18,6 +18,11 @@ MULTI = {"type": "MultiPolygon", "coordinates": [
     [[[-120, 38], [-119.99, 38], [-119.99, 38.01], [-120, 38.01], [-120, 38]]],
     [[[-121, 38], [-120.9999, 38], [-120.9999, 38.0001], [-121, 38]]]]}
 POINT = {"type": "Point", "coordinates": [-122.26, 37.87]}
+# A V-shaped sliver about 1 cm wide with arms about 1 km long. It holds no
+# res-10 cell centre, and its centroid lies in the open V, far from both arms.
+SLIVER = {"type": "Polygon", "coordinates": [[
+    [-121.5, 38], [-121.49, 38.005], [-121.49, 38.0049999], [-121.4999998, 38],
+    [-121.49, 37.9950001], [-121.49, 37.995], [-121.5, 38]]]}
 
 
 def geojson(*geoms):
@@ -109,6 +114,17 @@ class TestReadScope:
 
 
 class TestStore:
+    def test_small_concave_part_gets_a_cell_it_touches(self, local_base):
+        r = uploads.store_upload("app-a", geojson(SLIVER))
+        assert r["rows"] == 1
+        con = duckdb.connect()
+        con.sql("LOAD spatial; LOAD h3")
+        touches = con.sql(
+            f"SELECT ST_Intersects(ST_GeomFromText(h3_cell_to_boundary_wkt(h10)), "
+            f"ST_GeomFromGeoJSON('{json.dumps(SLIVER)}')) "
+            f"FROM read_parquet('{r['path']}')").fetchall()[0][0]
+        assert touches
+
     def test_polygons_points_and_parts(self, local_base):
         r = uploads.store_upload("app-a", geojson(BOX, MULTI, POINT))
         assert r["path"].startswith(f"{local_base}/app-a/") and r["path"].endswith(".parquet")
@@ -120,7 +136,7 @@ class TestStore:
                               "FROM t GROUP BY ALL ORDER BY 1, 2")
         assert got[0][:3] == (1, 1, False) and got[0][3] > 1000
         assert got[1][:3] == (2, 1, False) and got[1][3] > 10
-        assert got[2] == (2, 2, False, 1)  # centroid fallback
+        assert got[2] == (2, 2, False, 1)  # one cell under a point inside the part
         assert got[3] == (3, None, True, 1)
         # The point's cells, and rows sorted by h0.
         point = rows(r["path"], "SELECT h0, h8 FROM t WHERE feature = 3")[0]

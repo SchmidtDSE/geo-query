@@ -36,7 +36,8 @@ the hex datasets with partition pruning.
   contains, for each of its parts (`part`, from 1), with the feature's other
   columns (`feature`, from 1) and without its geometry, which would otherwise be
   repeated on every cell. A part too small to contain a cell centre gets the
-  cell at its centroid.
+  cell at a point inside it (ST_PointOnSurface), so a concave sliver's cell
+  still touches the sliver.
 - Any other geometry is one row with its WKB and null cells.
 A file with no geometry column is stored as it is.
 """
@@ -281,7 +282,7 @@ def convert_sql(con, fmt: str, src_path: str, out_path: str) -> None:
           filled AS (
             SELECT feature, {attrs}part,
                    h3_polygon_wkt_to_cells(ST_AsText(pg), {FILL_RES}) AS cs,
-                   ST_Centroid(pg) AS c
+                   ST_PointOnSurface(pg) AS c
             FROM numbered
           ),
           poly AS (
