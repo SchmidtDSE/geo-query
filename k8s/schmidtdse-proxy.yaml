@@ -181,6 +181,7 @@ spec:
           - datacenters
           # The hosted glen apps (SchmidtDSE/glen#541).
           - glen-maps
+          - nature-policy
           - naturetrace
           - padus
           - roadless-rule
