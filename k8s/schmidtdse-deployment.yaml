@@ -72,6 +72,14 @@ spec:
                 path: tpl-parcels-s3-read/s3-key
               - key: s3-secret
                 path: tpl-parcels-s3-read/s3-secret
+          - secret:
+              name: cacao-s3-read
+              optional: true
+              items:
+              - key: s3-key
+                path: cacao-s3-read/s3-key
+              - key: s3-secret
+                path: cacao-s3-read/s3-secret
       # Spill space: the root filesystem is read-only. Capped at the namespace's
       # default ephemeral-storage limit (50Gi on NRP), stated here so the cap
       # doesn't depend on that default; past it the pod is evicted, not the node
