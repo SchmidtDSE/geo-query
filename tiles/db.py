@@ -238,6 +238,17 @@ _store_cons: dict = {}
 _store_cons_lock = threading.Lock()
 
 
+def _forget_stale(kind: str, store) -> None:
+    """Drop cached connections of `kind` for this store's namespace that hold
+    another key: after a rotation (#639) the store compares unequal and gets a
+    new connection, and the old one must not linger. Not closed here, as a
+    request may still hold a cursor on it; it closes once nothing refers to it.
+    Call with _store_cons_lock held."""
+    for k in [k for k in _store_cons
+              if k[0] == kind and k[1].namespace == store.namespace and k[1] != store]:
+        del _store_cons[k]
+
+
 def store_serve_connection(store) -> duckdb.DuckDBPyConnection:
     """The long-lived connection that serves an isolated store's tiles and
     metadata. It holds only that store's key and never runs caller SQL. Use a
@@ -246,6 +257,7 @@ def store_serve_connection(store) -> duckdb.DuckDBPyConnection:
     with _store_cons_lock:
         con = _store_cons.get(key)
         if con is None:
+            _forget_stale("serve", store)
             con = _store_connection(store)
             _store_cons[key] = con
         return con
@@ -261,6 +273,7 @@ def store_marker_connection(store) -> duckdb.DuckDBPyConnection:
     with _store_cons_lock:
         con = _store_cons.get(key)
         if con is None:
+            _forget_stale("marker", store)
             con = duckdb.connect(":memory:", config=connect_config(1))
             con.sql(disable_persistent_secrets_sql())
             con.sql("LOAD httpfs")
