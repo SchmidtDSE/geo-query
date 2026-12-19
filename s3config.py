@@ -16,7 +16,10 @@ https→s3 rewrite of caller SQL) and the tile subsystem
     s3_prefix            replacement prefix (s3:// form DuckDB can glob)
     secret               when set, a prefix-scoped DuckDB secret is created on
                          every connection: {endpoint, scope, region?, url_style?,
-                         use_ssl?, key_id?, secret?}
+                         use_ssl?, key_id?, secret?, key_id_file?,
+                         secret_file?}. key_id_file/secret_file name files
+                         under KEY_FILE_ROOT holding the pair, read on every
+                         use (#639); see resolve_key_pair.
     callers              optional list of token names (#583). The secret then
                          goes only on query connections for those callers, and
                          never on the shared tile connections; it must have a
@@ -257,15 +260,78 @@ def granted_callers(src: dict) -> list[str] | None:
     return []
 
 
+# -------------------------------------------------------------------------
+# Key pairs read from files (#639)
+# -------------------------------------------------------------------------
+# A Kubernetes Secret mounted as a volume is updated in place after a rotation,
+# so reading the files on every use picks up a new pair with no restart.
+_DEFAULT_KEY_FILE_ROOT = "/etc/mcp-sources"
+
+
+class KeyFileError(Exception):
+    """A key file named by a source or tile store could not be read. The
+    message never holds the file's contents."""
+
+
+def key_file_root() -> str:
+    """The only directory key files may be read from (KEY_FILE_ROOT)."""
+    return os.environ.get("KEY_FILE_ROOT", "").strip() or _DEFAULT_KEY_FILE_ROOT
+
+
+def read_key_file(path) -> str:
+    """The stripped contents of a key file under key_file_root().
+
+    The resolved path must stay under the root, so a configuration cannot name
+    some other file in the pod (a service-account token, say) and send it to an
+    endpoint as a key. Kubelet's `..data` symlinks resolve inside the mount.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise KeyFileError("a key file path is empty")
+    root = os.path.realpath(key_file_root())
+    real = os.path.realpath(path.strip())
+    if os.path.commonpath([root, real]) != root:
+        raise KeyFileError(f"a key file is outside {key_file_root()}")
+    try:
+        with open(real, encoding="utf-8") as f:
+            value = f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        raise KeyFileError(f"a key file could not be read ({type(e).__name__})") from None
+    if not value:
+        raise KeyFileError("a key file is empty")
+    return value
+
+
+def resolve_key_pair(sec: dict) -> dict:
+    """A copy of `sec` with key_id/secret read from key_id_file/secret_file.
+
+    An entry naming files uses them and nothing else; one without keeps its
+    inline values. Raises KeyFileError when a named file cannot be read.
+    """
+    if not sec.get("key_id_file") and not sec.get("secret_file"):
+        return sec
+    out = {k: v for k, v in sec.items() if k not in ("key_id_file", "secret_file")}
+    out["key_id"] = read_key_file(sec.get("key_id_file"))
+    out["secret"] = read_key_file(sec.get("secret_file"))
+    return out
+
+
+# An endpoint that can never resolve (RFC 6761). A granted source whose key
+# cannot be read gets a secret with this endpoint over its scope, so its paths
+# fail there instead of falling to the anonymous default secret (#639).
+UNAVAILABLE_ENDPOINT = "key-unavailable.invalid"
+
+
 def _secret_stmt(src: dict) -> str | None:
     """The CREATE SECRET statement for one registry entry, or None if it has none.
 
     All values are quote-escaped; USE_SSL is inferred from the endpoint unless
-    the entry says otherwise.
+    the entry says otherwise. Raises KeyFileError when the entry names key
+    files that cannot be read.
     """
     sec = src.get("secret")
     if not sec or not sec.get("endpoint"):
         return None
+    sec = resolve_key_pair(sec)
     use_ssl = str(sec.get("use_ssl", infer_use_ssl(sec["endpoint"]))).strip().lower()
     parts = [
         "TYPE S3",
@@ -298,46 +364,90 @@ def source_secret_sql() -> list[str]:
     stmts = []
     for src in get_sources():
         if granted_callers(src) is None:
-            stmt = _secret_stmt(src)
+            try:
+                stmt = _secret_stmt(src)
+            except KeyFileError as e:
+                print(f"⚠️ S3_SOURCES entry {src.get('name')!r} skipped: {e}", file=sys.stderr)
+                continue
             if stmt:
                 stmts.append(stmt)
     return stmts
+
+
+def _granted_sources(caller: str) -> list[dict]:
+    """The scoped registry entries granted to `caller`; [] for an empty caller."""
+    if not caller:
+        return []
+    out = []
+    for src in get_sources():
+        callers = granted_callers(src)
+        if callers is None or caller not in callers:
+            continue
+        if not (src.get("secret") or {}).get("scope"):
+            # Unscoped, it would compete with the default `s3` secret for
+            # every path, a tie DuckDB breaks arbitrarily (#271).
+            print(f"⚠️ S3_SOURCES entry {src.get('name')!r} has `callers` but no "
+                  f"secret.scope; it is not granted", file=sys.stderr)
+            continue
+        out.append(src)
+    return out
+
+
+def _unavailable_stmt(src: dict) -> str:
+    """A secret over the source's scope that can reach no host."""
+    return (
+        f"CREATE OR REPLACE SECRET {_secret_identifier(src['name'])} ("
+        f"TYPE S3, KEY_ID '', SECRET '', ENDPOINT '{UNAVAILABLE_ENDPOINT}', "
+        f"URL_STYLE 'path', USE_SSL 'true', "
+        f"SCOPE '{sql_quote(src['secret']['scope'])}')"
+    )
 
 
 def granted_secret_sql(caller: str) -> list[str]:
     """CREATE SECRET statements for the registry sources granted to `caller`,
     the name of the bearer token that authorised the request (#583).
 
-    Empty for an empty caller (auth off, or an exempt route).
+    Empty for an empty caller (auth off, or an exempt route). A source whose
+    key files cannot be read gets a secret that reaches no host, never none:
+    without one its paths would go to the anonymous default secret (#639).
     """
-    if not caller:
-        return []
     stmts = []
-    for src in get_sources():
-        callers = granted_callers(src)
-        if callers is not None and caller in callers:
-            if not (src.get("secret") or {}).get("scope"):
-                # Unscoped, it would compete with the default `s3` secret for
-                # every path, a tie DuckDB breaks arbitrarily (#271).
-                print(f"⚠️ S3_SOURCES entry {src.get('name')!r} has `callers` but no "
-                      f"secret.scope; it is not granted", file=sys.stderr)
-                continue
+    for src in _granted_sources(caller):
+        try:
             stmt = _secret_stmt(src)
-            if stmt:
-                stmts.append(stmt)
+        except KeyFileError as e:
+            print(f"⚠️ Granted source {src.get('name')!r} unavailable: {e}", file=sys.stderr)
+            stmt = _unavailable_stmt(src)
+        if stmt:
+            stmts.append(stmt)
     return stmts
+
+
+def unavailable_source_error(caller: str, sql: str) -> str | None:
+    """A plain refusal when `sql` names a path in a source granted to `caller`
+    whose key files cannot be read, else None (#639). Names the source, never
+    a file path or its contents."""
+    for src in _granted_sources(caller):
+        scope = src["secret"]["scope"].rstrip("/")
+        if scope not in sql:
+            continue
+        try:
+            resolve_key_pair(src["secret"])
+        except KeyFileError:
+            return (f"SQL Error: the private source {src['name']!r} is unavailable on this "
+                    f"server: its key could not be read. Ask the server's operators.")
+    return None
 
 
 def granted_credentials(caller: str) -> tuple[str, ...]:
     """Key IDs and secrets of the registry sources granted to `caller`, for
     redaction: an S3 error can repeat the key ID, and that text reaches the
-    model (#583)."""
-    if not caller:
-        return ()
+    model (#583). Read from key files where an entry names them."""
     values = []
-    for src in get_sources():
-        callers = granted_callers(src)
-        if callers is not None and caller in callers:
-            sec = src.get("secret") or {}
-            values += [sec.get("key_id") or "", sec.get("secret") or ""]
+    for src in _granted_sources(caller):
+        try:
+            sec = resolve_key_pair(src.get("secret") or {})
+        except KeyFileError:
+            continue  # nothing of it reaches a connection
+        values += [sec.get("key_id") or "", sec.get("secret") or ""]
     return tuple(v for v in values if v)

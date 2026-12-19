@@ -282,7 +282,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # -------------------------------------------------------------------------
 # 4. ISOLATION ENGINE
 # -------------------------------------------------------------------------
-from s3config import granted_credentials, rewrite_sql_hrefs
+from s3config import granted_credentials, rewrite_sql_hrefs, unavailable_source_error
 import querycache
 import uploads
 # Connection setup and rendering live in queryworker, shared with the worker
@@ -344,6 +344,11 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
     # proxy injected for this query. The secrets belong to the deployment.
     if SECRET_FUNCTIONS.search(sql_query):
         return "SQL Error: duckdb_secrets() and which_secret() are not available here: the S3 secrets belong to the deployment."
+    # A granted private source whose key files cannot be read is refused by
+    # name, rather than failing as an opaque S3 error (#639).
+    refusal = unavailable_source_error(CALLER_TOKEN.get(), sql_query)
+    if refusal:
+        return refusal
     # One worker process per query (#551): it is killed at the time limit or
     # when the client goes, and its memory returns to the OS when it exits.
     if QUERY_WORKER is not None:
@@ -829,6 +834,9 @@ def register_hex_tiles(
     except TileStoreError as e:
         return {"status": "failed", "error": str(e)}
     grantee = CALLER_TOKEN.get() if store.private else ""
+    refusal = unavailable_source_error(grantee, sql)
+    if refusal:
+        return {"status": "failed", "error": refusal.removeprefix("SQL Error: ")}
     # A fresh connection per call, closed on return (#519). The probes run the
     # caller's SQL (the finest_res probe runs its whole aggregation). They used to
     # run on the pod-lifetime tile connection, and a long-lived DuckDB instance

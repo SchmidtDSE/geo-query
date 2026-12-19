@@ -393,6 +393,15 @@ A shared server can also hold an app's key itself and grant it to that app's tok
 ```
 
 - Keep a private entry out of public manifests: put it in `S3_SOURCES_PRIVATE`, which has the same format, is merged after `S3_SOURCES`, and is meant to be set from a Secret. Its bucket, host and key then appear nowhere in the repository.
+- Rather than carry the key, an entry can name the files of the app's own mounted Kubernetes Secret, in place of `key_id` and `secret` (#639):
+
+  ```json
+  "secret": {"endpoint": "s3.example.org", "scope": "s3://app-a-private",
+             "key_id_file": "/etc/mcp-sources/app-a-s3-read/s3-key",
+             "secret_file": "/etc/mcp-sources/app-a-s3-read/s3-secret"}
+  ```
+
+  The files are read on every query, so rotating the app's Secret takes effect once the kubelet updates the mounted files, with no restart. They must be under `KEY_FILE_ROOT` (default `/etc/mcp-sources`). Mount each Secret there with `items` naming only its key fields, `optional: true`, and no `subPath`, which the kubelet does not update. If a file is missing or unreadable, a query naming the source is refused with the source's name, and nothing of the source is sent anonymously. `TILE_STORES` entries accept the same two fields.
 - The secret goes only on `query` connections authorised by one of those tokens. Other callers' reads of the scope fall back to the default `s3` secret. The `X-Glen-App` header plays no part.
 - A granted entry must have a `scope`. An entry whose `callers` is not a list of token names is granted to nobody.
 - Hex tiles of a granted caller go to that caller's own private tile store, never to the public tile bucket. Configure one per caller in `TILE_STORES`, a JSON object keyed by token name:

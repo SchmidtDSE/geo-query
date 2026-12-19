@@ -17,6 +17,10 @@ gets a private store from TILE_STORES, a JSON object keyed by token name:
 - `endpoint`, `key_id`, `secret` (and optional `region`, `url_style`,
   `use_ssl`) are a key that can list, read and write `base`. It is scoped to
   `base` and held only by connections that never run caller SQL.
+  `key_id_file` and `secret_file` may name files under KEY_FILE_ROOT in place
+  of `key_id` and `secret` (#639). They are read on every use, so a rotated
+  mounted Secret takes effect with no restart. A store whose files cannot be
+  read is refused, never used without its key.
 - `url_base` is where the app's browser fetches tiles: the app's own proxy,
   which adds its token. Defaults to MCP_PUBLIC_BASE_URL.
 
@@ -39,7 +43,8 @@ import re
 import sys
 from dataclasses import dataclass
 
-from s3config import default_endpoint, get_sources, granted_callers, infer_use_ssl, sql_quote
+from s3config import (KeyFileError, default_endpoint, get_sources, granted_callers,
+                      infer_use_ssl, resolve_key_pair, sql_quote)
 
 PUBLIC_NAMESPACE = "hex"
 _PRIVATE_PREFIX = "hex-"
@@ -202,6 +207,12 @@ def private_store(owner: str) -> TileStore | None:
                              secret=_bucket_key(), isolated=True)
         return None
     base = str(cfg["base"]).strip().rstrip("/")
+    try:
+        cfg = resolve_key_pair(cfg)
+    except KeyFileError as e:
+        # Without its key the store would be read and written anonymously.
+        print(f"⚠️ TILE_STORES entry {owner!r} unavailable: {e}", file=sys.stderr)
+        return None
     secret = tuple(sorted(
         (k, str(v)) for k, v in cfg.items()
         if k in ("endpoint", "key_id", "secret", "region", "url_style", "use_ssl") and v is not None
@@ -231,6 +242,13 @@ def store_for_caller(caller: str) -> TileStore:
     store = private_store(caller)
     if store is not None:
         return store
+    cfg = _configured().get(caller)
+    if isinstance(cfg, dict) and str(cfg.get("base", "")).strip():
+        # It has a store of its own; never fall back to the public one.
+        raise TileStoreError(
+            "Hex tiles are not available to this app right now: the key of its private "
+            "tile store could not be read. Ask the server's operators."
+        )
     if has_grants(caller):
         raise TileStoreError(
             "Hex tiles are not available to this app on this server: it reads private "

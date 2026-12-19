@@ -33,6 +33,28 @@ spec:
         secret:
           secretName: duckdb-mcp-tokens
           defaultMode: 0440
+      # Private sources' key pairs (#639), read on every query from files that
+      # entries in duckdb-mcp-private-sources name (key_id_file / secret_file),
+      # so a rotated Secret takes effect with no restart. Each app's own Secret,
+      # at <secret-name>/<field>, key fields only (`items`), never subPath, which
+      # kubelet does not update. Optional: a missing Secret refuses only that
+      # source, by name, and never stops the pod from starting.
+      - name: mcp-sources
+        projected:
+          defaultMode: 0440
+          sources:
+          - secret:
+              name: mcp-private-wyoming-secrets
+              optional: true
+              items:
+              - key: wyoming-s3-key-id
+                path: mcp-private-wyoming-secrets/wyoming-s3-key-id
+              - key: wyoming-s3-secret
+                path: mcp-private-wyoming-secrets/wyoming-s3-secret
+              - key: tile-write-key-id
+                path: mcp-private-wyoming-secrets/tile-write-key-id
+              - key: tile-write-secret
+                path: mcp-private-wyoming-secrets/tile-write-secret
       # Spill space: the root filesystem is read-only. Capped at the namespace's
       # default ephemeral-storage limit (50Gi on NRP), stated here so the cap
       # doesn't depend on that default; past it the pod is evicted, not the node
@@ -158,6 +180,9 @@ spec:
         volumeMounts:
         - name: mcp-tokens
           mountPath: /etc/mcp-tokens
+          readOnly: true
+        - name: mcp-sources
+          mountPath: /etc/mcp-sources
           readOnly: true
         - name: tmp
           mountPath: /tmp
