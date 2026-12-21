@@ -149,9 +149,11 @@ spec:
         # (rustfs-private-tiles-write, this bucket only) goes only on connections
         # that never run caller SQL. A caller with granted sources and no
         # TILE_STORES entry gets its own prefix here.
-        # Repeated-query cache (#618), in the tile bucket below. A day, not
-        # the default hour: coasts has ~15 readers and few visits a day. Change
-        # QUERY_CACHE_EPOCH to drop every entry, e.g. after a source rewrite.
+        # Repeated-query cache (#618), in the tile bucket below. An entry whose
+        # source files were all listed lives a week and is dropped when a file
+        # changes (#620); this TTL is for the rest. A day, not the default
+        # hour: coasts has ~15 readers and few visits a day. Change
+        # QUERY_CACHE_EPOCH to drop every entry at once.
         - name: QUERY_CACHE_TTL
           value: "86400"
         - name: QUERY_CACHE_EPOCH

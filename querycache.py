@@ -21,8 +21,26 @@ The key is a hash of:
 - the caller's token name, when the caller has private grants (#583) or the SQL
   reads the upload store (#586), so such a result is served only to that caller;
 - the image's GIT_SHA, so a new build never serves an older build's rendering;
-- QUERY_CACHE_EPOCH, which an operator changes to drop every entry at once,
-  for example after rewriting a source file in place.
+- QUERY_CACHE_EPOCH, which an operator changes to drop every entry at once;
+- the sources' fingerprint, when there is one (#620, below).
+
+Sources (#620). Before each lookup, the files the SQL names are listed: every
+s3:// or https:// path written as a string literal, after the https-to-s3
+rewrite, globs included. Each file's path, size and last-modified time go into
+the key, so a file rewritten in place gives a new key and a fresh result. When
+every path resolves, the entry lives QUERY_CACHE_SOURCE_TTL (default 7 days).
+When any does not (it matches no file, has no last-modified time, the listing
+fails or runs past QUERY_CACHE_TIMEOUT, or the SQL names no path), the entry
+gets the plain QUERY_CACHE_TTL. A path the SQL builds at run time (with ||,
+format() and the like) leaves a literal that matches no file, so it too falls
+back to the TTL. QUERY_CACHE_SOURCE_TTL=0 turns the listing off.
+
+The listing runs on its own connection: the caller's read secrets (the same
+ones the query gets: default, registry, grants and uploads), locked down like a
+query connection, and no caller SQL. read_blob() with only filename, size and
+last_modified selected costs one S3 LIST per glob and one HEAD per plain path,
+and reads no file's content (measured: a 122-file h0=* glob is two LIST
+requests, about 0.1 s).
 
 What is cached: a single SELECT (or WITH / FROM) statement that names no
 statement that writes or changes state, calls no function whose value changes
@@ -52,8 +70,9 @@ import duckdb
 from dbconfig import connect_config, disable_persistent_secrets_sql, first_row, lock_down
 from s3config import sql_quote
 
-FORMAT = "1"
+FORMAT = "2"
 _DEFAULT_TTL = 3600.0
+_DEFAULT_SOURCE_TTL = 7 * 86400.0
 _DEFAULT_MAX_BYTES = 1024 * 1024
 _DEFAULT_TIMEOUT = 2.0
 _DEFAULT_BACKOFF = 60.0
@@ -86,6 +105,17 @@ def ttl() -> float:
         value = float(raw) if raw else _DEFAULT_TTL
     except ValueError:
         return _DEFAULT_TTL
+    return max(value, 0.0)
+
+
+def source_ttl() -> float:
+    """Lifetime of an entry whose sources were all fingerprinted (#620); 0
+    turns the listing off."""
+    raw = os.environ.get("QUERY_CACHE_SOURCE_TTL", "").strip()
+    try:
+        value = float(raw) if raw else _DEFAULT_SOURCE_TTL
+    except ValueError:
+        return _DEFAULT_SOURCE_TTL
     return max(value, 0.0)
 
 
@@ -189,20 +219,27 @@ def _owner(sql: str, caller: str) -> str:
 
 
 def key_for(sql: str, *, s3_key=None, s3_secret=None, s3_endpoint=None, s3_scope=None,
-            s3_region=None, s3_url_style=None, caller: str = "") -> str | None:
-    """The cache key for this call, or None when it is not cached."""
+            s3_region=None, s3_url_style=None, caller: str = "", sources: str = "") -> str | None:
+    """The cache key for this call, or None when it is not cached. `sources` is
+    source_fingerprint()'s value, or '' when there is none."""
     if not base() or s3_key or s3_secret or not _available():
         return None
     if any(m in sql.lower() for m in _MUTABLE) or not is_read_only(sql):
         return None
     parts = [FORMAT, os.environ.get("GIT_SHA", "unknown"),
              os.environ.get("QUERY_CACHE_EPOCH", "").strip(), sql, s3_endpoint or "",
-             s3_scope or "", s3_region or "", s3_url_style or "", _owner(sql, caller)]
+             s3_scope or "", s3_region or "", s3_url_style or "", _owner(sql, caller),
+             sources]
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
 def _path(key: str) -> str:
     return f"{base()}/{key}.parquet"
+
+
+def _set_global(con, settings) -> None:
+    for setting in settings:
+        con.sql(f"SET GLOBAL {setting}")
 
 
 _con = None
@@ -221,13 +258,18 @@ def _connection() -> duckdb.DuckDBPyConnection:
             con = duckdb.connect(":memory:", config=connect_config(1))
             con.sql(disable_persistent_secrets_sql())
             con.sql("LOAD httpfs")
-            con.sql("SET enable_external_file_cache=false")
-            con.sql("SET enable_http_metadata_cache=false")
-            con.sql("SET enable_object_cache=false")
-            # Fail fast: a cache that waits on an unreachable store holds up
-            # every query behind it.
-            con.sql(f"SET http_timeout={max(1, round(timeout()))}")
-            con.sql("SET http_retries=0")
+            # GLOBAL: every call uses a cursor, which takes global settings
+            # only. A plain SET left cursors on DuckDB's 30 s timeout and three
+            # retries.
+            _set_global(con, (
+                "enable_external_file_cache=false",
+                "enable_http_metadata_cache=false",
+                "enable_object_cache=false",
+                # Fail fast: a cache that waits on an unreachable store holds
+                # up every query behind it.
+                f"http_timeout={max(1, round(timeout()))}",
+                "http_retries=0",
+            ))
             if here.startswith("s3://"):
                 stmt = _store().secret_sql()
                 if stmt:
@@ -239,8 +281,9 @@ def _connection() -> duckdb.DuckDBPyConnection:
         return _con
 
 
-def lookup(key: str) -> tuple[str, float] | None:
-    """(result text, age in seconds) of a live entry, or None."""
+def lookup(key: str, max_age: float | None = None) -> tuple[str, float] | None:
+    """(result text, age in seconds) of an entry younger than `max_age` (by
+    default ttl()), or None."""
     path = _path(key)
     if "://" not in path and not os.path.exists(path):
         return None
@@ -257,7 +300,7 @@ def lookup(key: str) -> tuple[str, float] | None:
     if row is None:
         return None
     age = time.time() - row[1]
-    if age < 0 or age > ttl():
+    if age < 0 or age > (ttl() if max_age is None else max_age):
         return None
     return row[0], age
 
@@ -283,3 +326,126 @@ def store_later(key: str, text: str) -> None:
     """store() on a background thread, so the caller is not kept waiting."""
     if cacheable_result(text):
         threading.Thread(target=store, args=(key, text), daemon=True).start()
+
+
+# --- Sources (#620) ---------------------------------------------------------
+
+_REMOTE = ("s3://", "https://")
+
+
+def source_paths(sql: str) -> list[str] | None:
+    """The remote paths the SQL names as string literals, after the https-to-s3
+    rewrite, or None when it names none or names one this cannot list (another
+    scheme). Literals inside comments do not count."""
+    from s3config import rewrite_sql_hrefs
+    sql, _ = rewrite_sql_hrefs(sql)
+    paths = []
+    for m in _INERT.finditer(sql):
+        token = m.group(0)
+        if not token.startswith("'"):
+            continue
+        value = token[1:-1].replace("''", "'")
+        if "://" not in value:
+            continue
+        if not value.startswith(_REMOTE):
+            return None
+        paths.append(value)
+    return sorted(set(paths)) or None
+
+
+def _listing_connection(s3_endpoint=None, s3_scope=None, s3_region=None, s3_url_style=None,
+                        grantee: str = "") -> duckdb.DuckDBPyConnection:
+    """A connection with the caller's read secrets, locked down, for listing."""
+    from queryworker import finish_connection
+    from s3config import source_secret_sql
+    con = duckdb.connect(":memory:", config=connect_config(1))
+    try:
+        con.sql(disable_persistent_secrets_sql())
+        con.sql("LOAD httpfs")
+        # GLOBAL so the cursors each call uses take them. A listing must see
+        # the files as they are now, and give up quickly.
+        _set_global(con, (
+            "enable_external_file_cache=false",
+            "enable_http_metadata_cache=false",
+            f"http_timeout={max(1, round(timeout()))}",
+            "http_retries=0",
+        ))
+        for stmt in source_secret_sql():
+            con.sql(stmt)
+        finish_connection(con, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region,
+                          s3_url_style=s3_url_style, grantee=grantee)
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+# Listing connections, one per set of secrets, kept a few minutes: building one
+# costs about 0.15 s (LOAD httpfs), a listing on a kept one about 0.02 s. Kept
+# briefly so rotated key files and changed grants are picked up; a stale one
+# can only make a listing fail, which falls back to the plain TTL.
+_LISTING_LIFETIME = 300.0
+_LISTING_MAX = 16
+_listing: dict[tuple, tuple[duckdb.DuckDBPyConnection, float]] = {}
+_listing_lock = threading.Lock()
+
+
+def _listing_cursor(*secrets) -> duckdb.DuckDBPyConnection:
+    now = time.monotonic()
+    with _listing_lock:
+        kept = _listing.get(secrets)
+        if kept is None or now - kept[1] > _LISTING_LIFETIME:
+            # Dropped, not closed: another thread may still hold a cursor.
+            if len(_listing) >= _LISTING_MAX:
+                _listing.pop(min(_listing, key=lambda k: _listing[k][1]))
+            kept = (_listing_connection(*secrets), now)
+            _listing[secrets] = kept
+        return kept[0].cursor()
+
+
+def _list(con, path: str) -> list[tuple]:
+    """(filename, size, last_modified) of every file `path` matches."""
+    return con.sql(
+        f"SELECT filename, size, last_modified::VARCHAR FROM read_blob('{sql_quote(path)}') "
+        f"ORDER BY filename").fetchall()
+
+
+def source_fingerprint(sql: str, *, s3_endpoint=None, s3_scope=None, s3_region=None,
+                       s3_url_style=None, grantee: str = "") -> str:
+    """A hash of every file the SQL names, or '' when any cannot be listed.
+
+    Never raises and never takes much longer than timeout(): the cache must not
+    slow a query down. '' means the entry gets the plain ttl()."""
+    if source_ttl() <= 0:
+        return ""
+    paths = source_paths(sql)
+    if not paths:
+        return ""
+    started = time.monotonic()
+    cur = None
+    timer = None
+    try:
+        cur = _listing_cursor(s3_endpoint, s3_scope, s3_region, s3_url_style, grantee)
+        # One budget for the whole listing: a ** glob over a large bucket can
+        # take many LIST pages.
+        timer = threading.Timer(max(0.0, timeout() - (time.monotonic() - started)), cur.interrupt)
+        timer.start()
+        digest = hashlib.sha256()
+        for path in paths:
+            rows = _list(cur, path)
+            if not rows or any(r[2] is None for r in rows):
+                return ""
+            digest.update(path.encode("utf-8") + b"\0")
+            for name, size, modified in rows:
+                digest.update(f"{name}\t{size}\t{modified}\n".encode("utf-8"))
+        return digest.hexdigest()
+    except Exception as e:
+        # The type only: an S3 error can carry the key ID.
+        print(f"⚠️ query cache: sources not fingerprinted ({type(e).__name__}); "
+              f"plain TTL", file=sys.stderr)
+        return ""
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if cur is not None:
+            cur.close()

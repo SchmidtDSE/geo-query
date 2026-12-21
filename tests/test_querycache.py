@@ -195,7 +195,173 @@ class TestFailOpen:
     def test_connection_fails_fast(self, local_cache, monkeypatch):
         monkeypatch.setattr(querycache, "_con", None)
         monkeypatch.setenv("QUERY_CACHE_TIMEOUT", "2")
-        con = querycache._connection()
-        settings = dict(con.sql("SELECT name, value FROM duckdb_settings() "
+        # On a cursor, which is what every call uses: a plain SET reached only
+        # the parent connection, and cursors kept 30 s and three retries.
+        cur = querycache._connection().cursor()
+        settings = dict(cur.sql("SELECT name, value FROM duckdb_settings() "
                                 "WHERE name IN ('http_timeout', 'http_retries')").fetchall())
         assert settings == {"http_timeout": "2", "http_retries": "0"}
+
+
+LANDFIRE = "s3://public-landfire/landfire-2016-evt/hex/h0=*/data_0.parquet"
+LEGEND = "s3://public-landfire/landfire-2016-evt/legend.parquet"
+
+
+class TestSourcePaths:
+    """Which files a query's fingerprint covers (#620)."""
+
+    def test_literals_are_collected_sorted_and_once(self):
+        sql = (f"SELECT * FROM read_parquet('{LANDFIRE}') l JOIN read_parquet('{LEGEND}') g "
+               f"USING (evt) JOIN read_parquet('{LEGEND}') h USING (evt)")
+        assert querycache.source_paths(sql) == sorted([LANDFIRE, LEGEND])
+
+    def test_published_https_paths_are_rewritten(self):
+        sql = ("SELECT * FROM read_parquet('https://s3-west.nrp-nautilus.io/"
+               "public-landfire/landfire-2016-evt/legend.parquet')")
+        assert querycache.source_paths(sql) == [LEGEND]
+
+    def test_comments_do_not_count(self):
+        sql = f"-- was 's3://public-x/old.parquet'\nSELECT * FROM read_parquet('{LEGEND}') /* 's3://y' */"
+        assert querycache.source_paths(sql) == [LEGEND]
+
+    def test_other_text_literals_do_not_count(self):
+        sql = f"SELECT * FROM read_parquet('{LEGEND}') WHERE name = 'Sagebrush'"
+        assert querycache.source_paths(sql) == [LEGEND]
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT 42",
+        "SELECT * FROM read_parquet('gs://bucket/x.parquet')",
+        f"SELECT * FROM read_parquet(['{LEGEND}', 'r2://bucket/x.parquet'])",
+    ])
+    def test_none_when_nothing_listable(self, sql):
+        assert querycache.source_paths(sql) is None
+
+
+class FakeListing:
+    """A listing cursor: path -> rows, or an exception to raise."""
+
+    def __init__(self, files):
+        self.files = files
+        self.closed = False
+
+    def sql(self, statement):
+        for path, rows in self.files.items():
+            if f"'{path}'" in statement:
+                if isinstance(rows, Exception):
+                    raise rows
+                return type("Rel", (), {"fetchall": lambda _self, r=rows: r})()
+        return type("Rel", (), {"fetchall": lambda _self: []})()
+
+    def interrupt(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class TestSourceFingerprint:
+    SQL = f"SELECT * FROM read_parquet('{LANDFIRE}') JOIN read_parquet('{LEGEND}') USING (evt)"
+
+    @pytest.fixture
+    def files(self, local_cache, monkeypatch):
+        monkeypatch.delenv("QUERY_CACHE_SOURCE_TTL", raising=False)
+        files = {
+            LANDFIRE: [("s3://public-landfire/landfire-2016-evt/hex/h0=1/data_0.parquet", 100,
+                        "2026-12-11 18:48:00+00"),
+                       ("s3://public-landfire/landfire-2016-evt/hex/h0=2/data_0.parquet", 200,
+                        "2026-12-11 18:48:01+00")],
+            LEGEND: [(LEGEND, 26133, "2026-12-21 18:00:00+00")],
+        }
+        monkeypatch.setattr(querycache, "_listing_cursor", lambda *_: FakeListing(files))
+        return files
+
+    def test_unchanged_files_same_fingerprint(self, files):
+        a = querycache.source_fingerprint(self.SQL)
+        assert a and a == querycache.source_fingerprint(self.SQL)
+
+    def test_rewritten_file_new_fingerprint(self, files):
+        before = querycache.source_fingerprint(self.SQL)
+        files[LEGEND] = [(LEGEND, 26133, "2026-12-21 19:30:00+00")]
+        assert querycache.source_fingerprint(self.SQL) not in ("", before)
+
+    def test_resized_file_new_fingerprint(self, files):
+        before = querycache.source_fingerprint(self.SQL)
+        files[LEGEND] = [(LEGEND, 27000, "2026-12-21 18:00:00+00")]
+        assert querycache.source_fingerprint(self.SQL) not in ("", before)
+
+    def test_new_partition_new_fingerprint(self, files):
+        before = querycache.source_fingerprint(self.SQL)
+        files[LANDFIRE] = files[LANDFIRE] + [
+            ("s3://public-landfire/landfire-2016-evt/hex/h0=3/data_0.parquet", 5, "2026-12-21 18:00:00+00")]
+        assert querycache.source_fingerprint(self.SQL) not in ("", before)
+
+    def test_path_matching_nothing_falls_back(self, files):
+        # Also what a path built with || leaves behind.
+        files[LEGEND] = []
+        assert querycache.source_fingerprint(self.SQL) == ""
+
+    def test_missing_last_modified_falls_back(self, files):
+        files[LEGEND] = [(LEGEND, 26133, None)]
+        assert querycache.source_fingerprint(self.SQL) == ""
+
+    def test_listing_error_falls_back(self, files):
+        files[LEGEND] = RuntimeError("HTTP Error: 403 Forbidden")
+        assert querycache.source_fingerprint(self.SQL) == ""
+
+    def test_listing_connection_error_falls_back(self, local_cache, monkeypatch):
+        def boom(*_):
+            raise RuntimeError("could not build")
+        monkeypatch.setattr(querycache, "_listing_cursor", boom)
+        assert querycache.source_fingerprint(self.SQL) == ""
+
+    def test_no_paths_no_listing(self, local_cache, monkeypatch):
+        def boom(*_):
+            raise AssertionError("listed")
+        monkeypatch.setattr(querycache, "_listing_cursor", boom)
+        assert querycache.source_fingerprint("SELECT 42") == ""
+
+    def test_source_ttl_zero_turns_it_off(self, files, monkeypatch):
+        monkeypatch.setenv("QUERY_CACHE_SOURCE_TTL", "0")
+        assert querycache.source_fingerprint(self.SQL) == ""
+
+    def test_fingerprint_changes_the_key(self, files):
+        fp = querycache.source_fingerprint(self.SQL)
+        assert querycache.key_for(self.SQL, sources=fp) != querycache.key_for(self.SQL)
+
+
+class TestSourceLifetime:
+    def test_default_is_a_week(self, monkeypatch):
+        monkeypatch.delenv("QUERY_CACHE_SOURCE_TTL", raising=False)
+        assert querycache.source_ttl() == 7 * 86400
+
+    def test_fingerprinted_entry_outlives_the_plain_ttl(self, local_cache, monkeypatch):
+        key = querycache.key_for(SQL, sources="f" * 64)
+        querycache.store(key, "result")
+        monkeypatch.setenv("QUERY_CACHE_TTL", "0.000001")
+        assert querycache.lookup(key) is None
+        assert querycache.lookup(key, querycache.source_ttl())[0] == "result"
+
+
+class TestListingConnection:
+    def test_locked_down_with_fast_failure_on_cursors(self, monkeypatch):
+        monkeypatch.setenv("QUERY_CACHE_TIMEOUT", "2")
+        monkeypatch.setattr(querycache, "_listing", {})
+        cur = querycache._listing_cursor(None, None, None, None, "")
+        settings = dict(cur.sql("SELECT name, value FROM duckdb_settings() WHERE name IN "
+                                "('http_timeout', 'http_retries', 'enable_http_metadata_cache', "
+                                "'lock_configuration', 'enable_external_access')").fetchall())
+        assert settings == {"http_timeout": "2", "http_retries": "0",
+                            "enable_http_metadata_cache": "false",
+                            "lock_configuration": "true", "enable_external_access": "false"}
+        with pytest.raises(Exception):
+            cur.sql("SELECT * FROM read_blob('/etc/hostname')").fetchall()
+
+    def test_kept_per_set_of_secrets(self, monkeypatch):
+        monkeypatch.setattr(querycache, "_listing", {})
+        built = []
+        monkeypatch.setattr(querycache, "_listing_connection",
+                            lambda *a: built.append(a) or type("C", (), {"cursor": lambda self: self})())
+        querycache._listing_cursor(None, None, None, None, "")
+        querycache._listing_cursor(None, None, None, None, "")
+        querycache._listing_cursor(None, None, None, None, "app-a")
+        assert len(built) == 2
