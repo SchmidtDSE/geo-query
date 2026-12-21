@@ -1,5 +1,6 @@
 from auth import CALLER, CALLER_TOKEN, caller_label, load_tokens, match_token
 from memstat import read_memory as _read_memory, instance_memory as _instance_memory
+import functools
 import os
 import re
 import socket
@@ -427,16 +428,27 @@ async def _query_tool(
     sql_query = _absent(sql) or _absent(sql_query)
     if not sql_query:
         return "SQL Error: no query provided — pass the SQL as `sql`."
-    # A recent identical read-only query answers at once, without a slot (#618).
-    cache_key = querycache.key_for(
-        sql_query, s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
-        s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
-        caller=CALLER_TOKEN.get())
+    # A recent identical read-only query answers at once, without a slot (#618),
+    # unless a file it reads has changed since (#620).
+    key_args = dict(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
+                    s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
+                    caller=CALLER_TOKEN.get())
+    cache_key = querycache.key_for(sql_query, **key_args)
+    max_age = None
     if cache_key:
-        hit = await anyio.to_thread.run_sync(querycache.lookup, cache_key)
+        sources = await anyio.to_thread.run_sync(functools.partial(
+            querycache.source_fingerprint, sql_query, s3_endpoint=s3_endpoint,
+            s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
+            grantee=CALLER_TOKEN.get()))
+        if sources:
+            cache_key = querycache.key_for(sql_query, **key_args, sources=sources)
+            max_age = querycache.source_ttl()
+    if cache_key:
+        hit = await anyio.to_thread.run_sync(querycache.lookup, cache_key, max_age)
         if hit:
             text, age = hit
-            print(f"⏱️ Query done [{CALLER.get()}] cached ({age:.0f}s old)", file=sys.stderr)
+            kept = "sources unchanged" if max_age is not None else "plain TTL"
+            print(f"⏱️ Query done [{CALLER.get()}] cached ({age:.0f}s old, {kept})", file=sys.stderr)
             # The text is the original result; the marker is in _meta, which
             # the model does not see, so benchmarks and debugging can tell.
             return CallToolResult(

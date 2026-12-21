@@ -855,6 +855,23 @@ class TestTileRouteMounted:
         out = anyio.run(lambda: server.mcp.call_tool("query", {"sql": sql}))
         assert out.content[0].text == first
 
+    def test_query_tool_misses_when_a_source_changed(self, monkeypatch, tmp_path):
+        """A file rewritten in place gives a new fingerprint, so the next call
+        runs the query again; unchanged files are served from the cache (#620)."""
+        import anyio, querycache, server
+        from mcp.types import CallToolResult
+        monkeypatch.setenv("QUERY_CACHE_BASE", str(tmp_path / "cache"))
+        monkeypatch.delenv("QUERY_CACHE_TTL", raising=False)
+        monkeypatch.setattr(querycache, "store_later", querycache.store)
+        state = {"fp": "a" * 64}
+        monkeypatch.setattr(querycache, "source_fingerprint", lambda *_a, **_k: state["fp"])
+        sql = "SELECT 7 AS answer"
+        assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), str)
+        assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), CallToolResult)
+        state["fp"] = "b" * 64
+        assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), str)
+        assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), CallToolResult)
+
     def test_query_tool_does_not_cache_errors(self, monkeypatch, tmp_path):
         import anyio, querycache, server
         monkeypatch.setenv("QUERY_CACHE_BASE", str(tmp_path / "cache"))
