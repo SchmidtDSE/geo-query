@@ -848,12 +848,12 @@ class TestTileRouteMounted:
         second = anyio.run(lambda: server._query_tool(sql=sql))
         assert isinstance(second, CallToolResult)
         assert second.content[0].text == first
-        assert second.structuredContent == {"result": first}
+        assert second.structuredContent is None
         assert second.meta[querycache.META_KEY]["hit"] is True
-        # Through the tool manager too: the result validates against the
-        # unchanged output schema.
+        # Through the tool manager too: text only, no structured copy (#647).
         out = anyio.run(lambda: server.mcp.call_tool("query", {"sql": sql}))
         assert out.content[0].text == first
+        assert out.structuredContent is None
 
     def test_query_tool_misses_when_a_source_changed(self, monkeypatch, tmp_path):
         """A file rewritten in place gives a new fingerprint, so the next call
@@ -880,15 +880,17 @@ class TestTileRouteMounted:
         assert anyio.run(lambda: server._query_tool(sql=sql)).startswith("SQL Error")
         assert isinstance(anyio.run(lambda: server._query_tool(sql=sql)), str)
 
-    def test_query_output_schema_is_unchanged(self):
-        """Returning a CallToolResult on a cache hit must not change the
-        advertised output schema: {"result": string}."""
+    def test_query_result_is_sent_once(self):
+        """query advertises no output schema and returns its result once, as
+        text, with no structuredContent copy, on a miss as on a hit (#647)."""
         from server import mcp
         import anyio
         tools = {t.name: t for t in anyio.run(mcp.list_tools)}
-        schema = tools["query"].outputSchema
-        assert schema["properties"] == {"result": {"title": "Result", "type": "string"}}
-        assert schema["required"] == ["result"]
+        assert tools["query"].outputSchema is None
+        out = anyio.run(lambda: mcp.call_tool("query", {"sql": "SELECT 3 AS n"}))
+        content = out.content if hasattr(out, "content") else out
+        assert len(content) == 1 and "3" in content[0].text
+        assert getattr(out, "structuredContent", None) is None
 
     def test_sql_tools_advertise_only_sql(self):
         """Both SQL tools advertise one required argument, `sql`; `sql_query` is
