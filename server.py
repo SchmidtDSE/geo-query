@@ -11,7 +11,6 @@ import uvicorn
 import sys
 import anyio
 from contextlib import contextmanager
-from typing import Annotated
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from rebinding import transport_security_from_env, describe as _describe_transport_security
@@ -419,7 +418,7 @@ async def _query_tool(
     s3_region: str | None = None,
     s3_url_style: str | None = None,
     sql_query: str | None = None,
-) -> Annotated[CallToolResult, str]:
+) -> CallToolResult | str:
     s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style = (
         _absent(v) for v in (s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style))
     # Both SQL tools advertise `sql` and silently accept `sql_query`, the name
@@ -453,7 +452,6 @@ async def _query_tool(
             # the model does not see, so benchmarks and debugging can tell.
             return CallToolResult(
                 content=[TextContent(type="text", text=text)],
-                structuredContent={"result": text},
                 _meta={querycache.META_KEY: {"hit": True, "age_seconds": round(age)}})
     enqueued = time.monotonic()
     stop = threading.Event()
@@ -491,7 +489,10 @@ async def _query_tool(
 # leaked internal name off inputSchema.title and call it as if it were the tool,
 # getting "Unknown tool" (#326).
 _query_tool.__name__ = "query"
-mcp.tool(name="query", description=query.__doc__)(_query_tool)
+# structured_output=False: the result is a markdown table, sent once as text.
+# FastMCP would otherwise also send it as structuredContent {"result": text},
+# doubling every response, and no client reads that copy (#647).
+mcp.tool(name="query", description=query.__doc__, structured_output=False)(_query_tool)
 
 # s3_key and s3_secret stay in the signature, so a server-side proxy can inject
 # a deployment's credentials into tools/call (tpl-internal's
