@@ -21,6 +21,13 @@ uv run --with duckdb benchmark-public.py
 
 Post-mortem on the DPP investigation. Conclusion: not a DuckDB bug — the original benchmark joined only on `h8` (missing `h0`), so there was nothing for DPP to propagate. When the join includes `AND p.h0 = c.h0`, DuckDB correctly prunes to 1/94 files on S3.
 
+### `raster-inplace/`
+
+The in-place raster benchmark for #644: Sentinel-2 point sampling and zonal statistics
+read through GDAL, rio-tiler and the DuckDB community extensions `raster` and `cog`, with a
+counting proxy so every engine's bytes are measured the same way. Its README has the method
+and the results.
+
 ### `gpu-vs-cpu.md`
 
 **Canonical record for the DuckDB-CPU vs Polars/cuDF-GPU comparison** (#227). Read it
