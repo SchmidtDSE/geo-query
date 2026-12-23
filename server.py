@@ -537,6 +537,7 @@ from tiles.pyramid import (
     build_hex_tiles,
     cached_result_dict,
     render_recipe,
+    is_class_tileset,
     _DISPLAY_HANDOFF_NOTE,
     _rollup_note,
     lock_is_stale,
@@ -765,6 +766,10 @@ def register_hex_tiles(
           levels roll up with MAX, a lower bound (see `rollup_note` in the
           result). Use this for richness maps — NOT plain COUNT, which
           measures sampling effort, not distinct species.
+        - "MODE": for ONE class column (land cover class, IUCN category,
+          integer or string): the dominant class per hex at every zoom.
+          `value_stats[<col>].classes` lists the classes with their cell
+          counts, and the recipe colors each class.
     - `color_scale`: "linear" (default) or "log". Controls how the viridis
       ramp is spread across the data domain in the returned recipe; the tiles
       themselves are identical either way. Use "log" for right-skewed data
@@ -784,8 +789,9 @@ def register_hex_tiles(
       verbatim from `tile_url_template`, plus a `value_column`. `next_step` in
       the response says the same thing. Also `value_columns` and `value_stats`
       ({<col>: {"by_res": {"<res>": {"min","max","mean"}}, "suggested_scale":
-      "linear"|"log"}}) if you want to customize the palette or honor the
-      log-scale hint, plus `hash`, `bounds`, `feature_count_finest`.
+      "linear"|"log"}}; for MODE, {"classes": [{"value","count"}], ...}) if
+      you want to customize the palette or honor the log-scale hint, plus
+      `hash`, `bounds`, `feature_count_finest`.
     - status="running": being built in the background. You get `hash` and
       `tile_url_template`. Call `get_hex_tile_status(hash, wait_seconds=30)`
       to poll — it long-polls server-side, so one call returns either the
@@ -813,7 +819,7 @@ def register_hex_tiles(
 
     2. Masked aggregate (value dataset inside a geographic mask):
 
-       SELECT a.h<H>, AVG(a.value) AS value         -- or MODE(class) / SUM / MAX
+       SELECT a.h<H>, AVG(a.value) AS value         -- or MODE(class) with agg="MODE" / SUM / MAX
        FROM read_parquet('<values_hex>', hive_partitioning = true) a
        SEMI JOIN read_parquet('<mask_hex>', hive_partitioning = true) b
                  USING (h<H>, h0)
@@ -980,6 +986,11 @@ def _apply_render_opts(result: dict, color_scale: str, layer_style: str) -> dict
     cs = (color_scale or "linear").lower()
     ls = (layer_style or "fill").lower()
     if result.get("status") == "done" and (cs == "log" or ls == "fill-extrusion"):
+        if is_class_tileset(result):
+            result["render_note"] = (
+                "color_scale and layer_style do not apply to agg=\"MODE\": a class "
+                "map gets one color per class, drawn flat.")
+            return result
         result.update(render_recipe(
             result, result["tile_url_template"], color_scale=cs, layer_style=ls,
         ))
