@@ -522,6 +522,27 @@ class TestS3Credentials:
             assert out.startswith("SQL Error: duckdb_secrets() and which_secret() are not available")
             assert "AKIDVISIBLE123" not in out
 
+    def test_geotiff_reads_refused(self):
+        """A file reader on a .tif path is refused at once, naming the hex route (#649)."""
+        p = "s3://public-cgls/cgls-lc100-2019-cog.tif"
+        for sql in (f"SELECT size FROM read_blob('{p}')",
+                    f"SELECT * FROM ST_Read('/vsis3/{p[5:]}')",
+                    f"SELECT * FROM st_read_meta('{p}')",
+                    f"SELECT * FROM read_text(['{p}'])",
+                    f"SELECT * FROM '{p}'",
+                    "SELECT * FROM read_blob('https://x.org/a.TIFF?sig=1')"):
+            out = query(sql)
+            assert out.startswith("SQL Error: GeoTIFF (.tif) files can't be read"), sql
+            assert "hex" in out
+
+    def test_geotiff_mentions_still_run(self):
+        """Naming a .tif path without reading it, e.g. a STAC asset search, runs (#649)."""
+        assert "a.tif" in query("SELECT 's3://x/a.tif' AS href")
+        from server import geotiff_read_error
+        assert geotiff_read_error("SELECT * FROM glob('s3://b/*.tif')") is None
+        assert geotiff_read_error(
+            "SELECT * FROM read_json('s3://cat/c.json') WHERE href LIKE '%.tif'") is None
+
     def test_credentials_redacted_from_errors_and_results(self):
         from server import redact_credentials
         assert redact_credentials("403 <AWSAccessKeyId>AKIDX123</AWSAccessKeyId>", ("AKIDX123", None)) == \

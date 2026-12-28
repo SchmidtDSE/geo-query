@@ -294,9 +294,9 @@ A dataset with no `cover_frac` column reduces to `SELECT DISTINCT <native cell>,
 ---
 
 ### Problem 3 — Raster pixels (raster-derived datasets)
-<!-- prov: issue=#3,#309,#355,#367,#549 models=deepseek-v4-flash-0731,glm-5.2,kimi-k3 added=2026-08-12 cell=cwhr13-use-fractional-hex-not-mode,fractional-overlay-weight-by-cell-area,h3-presence-mean-not-promote-res8 tier=core -->
+<!-- prov: issue=#3,#309,#355,#367,#549,#649 models=deepseek-v4-flash-0731,glm-5.2,kimi-k3,mistral-5-nano added=2026-08-12 cell=cwhr13-use-fractional-hex-not-mode,fractional-overlay-weight-by-cell-area,h3-presence-mean-not-promote-res8 tier=core -->
 
-Raster hex assets hold one value per cell at their native resolution. To report a total or attribute at a coarser resolution, GROUP BY the parent column with the reducer the STAC description names; for shares, use *Percent of A that is B*. Totals such as carbon or population are per-cell sums: use SUM, never AVG.
+Raster hex assets hold one value per cell at their native resolution. Answer any question about a raster's pixels from its hex asset; the source GeoTIFF can't be read with SQL. To report a total or attribute at a coarser resolution, GROUP BY the parent column with the reducer the STAC description names; for shares, use *Percent of A that is B*. Totals such as carbon or population are per-cell sums: use SUM, never AVG.
 ```sql
 -- Totals (carbon, biomass, population) → SUM; other values → the STAC reducer
 SELECT h8, h0, SUM(value) AS total
