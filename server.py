@@ -741,130 +741,67 @@ def register_hex_tiles(
     color_scale: str = "linear",
     layer_style: str = "fill",
 ) -> dict:
-    """Aggregate an H3 hex visualization to public object storage and return a
-    paste-ready MapLibre render recipe.
+    """Build an H3 hex tile layer from your SQL and return a MapLibre render
+    recipe (`source` and `layer`).
 
-    The server always builds a vector tile pyramid and hands back a ready
-    `source` and `layer`. You render those verbatim.
-
-    WHEN TO USE — only when the user explicitly asks for an aggregate
-    density / heatmap / hex-grid visualization over a region. Trigger phrases:
-    "hex map", "density map", "heatmap", "show density of X", "hex grid",
-    "aggregate X by hex", "visualize density of X", "map the count of X per
-    area".
-
-    Call this ONLY to display a value your SQL COMPUTES that is not already a
-    servable field anywhere. If the value already lives somewhere renderable,
-    render that instead:
-      - a raster field (effort, elevation, SST) -> the COG via titiler
-      - a column already in a layer's PMTiles   -> data-driven paint (set_style)
-      - a value your SQL computes, served by neither -> this tool
-    It also expects per-hex values across a region, large enough to exceed the
-    50-row `query` cap: a top-N answer is a `query` table, not a tile layer.
-    If intent is ambiguous, ask first.
+    WHEN TO USE — only when the user asks for a hex map, density map, heatmap
+    or hex grid of a value across a region. Use it only for a value your SQL
+    computes that is not already servable: a raster field renders from its COG
+    via titiler, and a column already in a layer's PMTiles renders with
+    data-driven paint (set_style). A top-N answer is a `query` table, not a
+    tile layer. If intent is ambiguous, ask first.
 
     Parameters:
-    - `sql`: a SELECT whose first column is an H3 index. The tool reads that
-      column's H3 resolution and uses it as the pyramid's finest level. To get
-      a coarser tileset, project upstream in the SQL (e.g.
-      `SELECT h3_cell_to_parent(h10, 6) AS h6, ...`).
-    - `agg`: aggregation applied at each coarser pyramid level.
-        - "COUNT" (default): SQL needs only the H3 column; output property
-          is `count` (row count per hex). Use it for raw, un-grouped
-          point/polygon rows. If your SELECT already produced one row per
-          cell (you wrote `GROUP BY h<H>`), pass "SUM" to total that value up
-          the pyramid, or "AVG"/"MAX" for an intensity — COUNT would count the
-          single row per cell and drop your value column.
-        - "AVG" / "SUM" / "MIN" / "MAX": SQL must return at least one
-          numeric value column after the H3 index; each is aggregated by
-          `agg` at every coarser level. AVG averages over the cells your SQL
-          returned, for values where a missing cell means "no data".
-        - "SHARE": for a fraction of each cell's area (0–1, e.g. cover_frac).
-          A coarser hex shows the share of its whole area: a cell your SQL
-          did not return counts as 0. Use it instead of AVG for coverage.
-        - "COUNT_DISTINCT": SQL must return a KEY column after the H3 index
-          (the thing counted distinctly, e.g. specieskey for species
-          richness). Output property is that column, holding the distinct
-          count per hex. Exact at the finest resolution; coarser pyramid
-          levels roll up with MAX, a lower bound (see `rollup_note` in the
-          result). Use this for richness maps — NOT plain COUNT, which
-          measures sampling effort, not distinct species.
-        - "MODE": for ONE class column (land cover class, IUCN category,
-          integer or string): the dominant class per hex at every zoom.
-          `value_stats[<col>].classes` lists the classes with their cell
-          counts, and the recipe colors each class.
-    - `color_scale`: "linear" (default) or "log". Controls how the viridis
-      ramp is spread across the data domain in the returned recipe; the tiles
-      themselves are identical either way. Use "log" for right-skewed data
-      (counts, populations) where a few hot cells otherwise wash everything
-      else out. `value_stats[<col>].suggested_scale` (see below) is a free
-      hint telling you when "log" is worth re-requesting — re-call with the
-      same SQL and `color_scale="log"` for a cache hit that just re-styles.
-    - `layer_style`: "fill" (default, flat 2D) or "fill-extrusion" (3D — hex
-      height also encodes the value). Like color_scale this only restyles the
-      recipe, not the tiles. For 3D the map client must set pitch > 0 to see
-      the extrusions; the returned `layer` is a `fill-extrusion` layer.
+    - `sql`: a SELECT whose first column is an H3 index; its resolution is the
+      finest level. For a coarser tileset, project in the SQL
+      (`SELECT h3_cell_to_parent(h10, 6) AS h6, ...`). Paste exact paths from
+      the STAC metadata and pass `hive_partitioning = true`.
+    - `agg`: how each coarser level combines the cells below it.
+        - "COUNT" (default): rows per hex, property `count`; the SQL needs only
+          the H3 column. For raw, ungrouped rows only: if you wrote
+          `GROUP BY h<H>`, use SUM, AVG or MAX on your value column.
+        - "AVG" / "SUM" / "MIN" / "MAX": on the numeric columns after the H3
+          index. AVG averages the cells your SQL returned (a missing cell
+          means no data).
+        - "SHARE": for a 0–1 fraction of each cell's area (e.g. cover_frac); a
+          missing cell counts as 0. Use it instead of AVG for coverage.
+        - "COUNT_DISTINCT": distinct values of the KEY column after the H3
+          index (e.g. `specieskey` for species richness, never plain COUNT).
+          Exact at the finest level; coarser levels are a lower bound
+          (`rollup_note`).
+        - "MODE": the dominant class of ONE class column (integer or string)
+          per hex; `value_stats[<col>].classes` lists the classes.
+    - `color_scale`: "linear" (default) or "log", for right-skewed data such
+      as counts. Restyles the recipe only; re-call with the same SQL to
+      restyle from cache, as `value_stats[<col>].suggested_scale` suggests.
+    - `layer_style`: "fill" (default) or "fill-extrusion" (3D; the map needs
+      pitch > 0). Restyles the recipe only.
 
-    Returns a dict with `status` ∈ {"done", "running", "failed"}:
-    - status="done" (cache hit or fast build): the tiles exist. They are NOT
-      on the map yet — display them by calling your client's map-display tool
-      (`add_hex_tile_layer` in the geo-agent apps) with `tile_url` copied
-      verbatim from `tile_url_template`, plus a `value_column`. `next_step` in
-      the response says the same thing. Also `value_columns` and `value_stats`
-      ({<col>: {"by_res": {"<res>": {"min","max","mean"}}, "suggested_scale":
-      "linear"|"log"}}; for MODE, {"classes": [{"value","count"}], ...}) if
-      you want to customize the palette or honor the log-scale hint, plus
-      `hash`, `bounds`, `feature_count_finest`.
-    - status="running": being built in the background. You get `hash` and
-      `tile_url_template`. Call `get_hex_tile_status(hash, wait_seconds=30)`
-      to poll — it long-polls server-side, so one call returns either the
-      final recipe or a single "still running" response. Do NOT retry
-      register_hex_tiles with different parameters; the original build still
-      finishes, and re-submitting only queues more work.
-    - status="failed": build raised an error inline. `error` has the message.
-      Safe to re-submit with adjusted parameters.
+    SQL examples (`<H>` is the H3 resolution, usually 8):
+    - Density: `SELECT h<H> FROM read_parquet('<hex_path>') WHERE <filter>`
+      with agg="COUNT". For raw lat/lng points:
+      `h3_latlng_to_cell(lat, lng, <H>) AS h<H>`.
+    - Value inside a mask: put the `SEMI JOIN` to the mask on the raw
+      `read_parquet()`, before `GROUP BY` (CRITICAL rule 4 of `query`), and
+      pass the matching agg.
+    - Species richness: `SELECT h<H>, specieskey FROM read_parquet(...)
+      WHERE <quality filters>` with agg="COUNT_DISTINCT".
 
-    If your client has no map-display tool and you are driving MapLibre
-    directly, `source` and `layer` are paste-ready with a viridis ramp:
-        map.addSource(id, result.source);
-        map.addLayer({id: ..., source: id, ...result.layer});
-
-    SQL patterns — pick the one matching the ask; paste exact paths from
-    the dataset's STAC metadata. `<H>` is the H3 resolution, usually 8.
-
-    1. Density (count features per hex):
-
-       SELECT h<H> FROM read_parquet('<hex_path>') WHERE <filter>
-
-       Call agg="COUNT". Works for pre-indexed points (GBIF) or polygons
-       (PAD-US). For raw points with lat/lng:
-       `h3_latlng_to_cell(lat, lng, <H>) AS h<H>`.
-
-    2. Masked aggregate (value dataset inside a geographic mask):
-
-       SELECT a.h<H>, AVG(a.value) AS value         -- or MODE(class) with agg="MODE" / SUM / MAX
-       FROM read_parquet('<values_hex>', hive_partitioning = true) a
-       SEMI JOIN read_parquet('<mask_hex>', hive_partitioning = true) b
-                 USING (h<H>, h0)
-       WHERE a.value IS NOT NULL
-       GROUP BY a.h<H>;
-
-       Call agg="AVG" (or the matching op). The SEMI JOIN must sit on the
-       raw read_parquet(), upstream of GROUP BY — see CRITICAL rule 4 in
-       the `query` description.
-
-    3. Distinct-count per hex (e.g. species richness — distinct species
-       per cell, NOT occurrence count):
-
-       SELECT h<H>, specieskey                 -- H3 index, then the key to count
-       FROM read_parquet('<hex_path>', hive_partitioning = true)
-       WHERE <coordinate-quality filters>      -- see the gbif STAC data-quality note
-       GROUP BY h<H>, specieskey               -- pre-dedup optional; the agg does the distinct
-
-       Call agg="COUNT_DISTINCT". Exact at the finest resolution; coarser
-       levels are a MAX-based lower bound (result carries `rollup_note`).
-
-    Always pass hive_partitioning = true so the planner can prune h0=* files.
+    Returns `status`:
+    - "done": the tiles exist but are NOT on the map yet. Call your client's
+      map tool (`add_hex_tile_layer` in glen apps) with `tile_url` copied
+      verbatim from `tile_url_template` and a `value_column`, as `next_step`
+      says. Also returns `value_columns`, `value_stats` (per column: min, max
+      and mean per resolution, `suggested_scale`; for MODE, `classes`),
+      `hash`, `bounds`, `feature_count_finest`. Without a map tool,
+      `map.addSource(id, result.source)` and
+      `map.addLayer({id, source: id, ...result.layer})`.
+    - "running": building in the background. Call
+      `get_hex_tile_status(hash, wait_seconds=30)`. Do NOT call
+      register_hex_tiles again with other parameters; the build still
+      finishes and a re-submit only queues more work.
+    - "failed": `error` has the message; you may re-submit with adjusted
+      parameters.
     """
     # Published https paths from any STAC client run as-is (#528). Before the
     # cache key is taken, so the https and s3:// forms share one pyramid.
@@ -1103,38 +1040,21 @@ def _status_check_once(hash: str, con=None, store=None):
 def get_hex_tile_status(
     hash: str, wait_seconds: int = 0, color_scale: str = "linear", layer_style: str = "fill",
 ) -> dict:
-    """Poll the status of a pyramid build started by register_hex_tiles.
+    """Poll a pyramid build after register_hex_tiles returned status "running".
 
-    Call this when register_hex_tiles returned {status: "running"}.
+    Pass `wait_seconds=30` (clamped to 0–60): the server waits until the build
+    finishes or the time runs out, so one call returns the result or one
+    "still running" answer. Do not poll faster. `color_scale` and
+    `layer_style` restyle the finished recipe, as in register_hex_tiles.
 
-    Long-poll: pass `wait_seconds` (clamped to [0, 60]) to let the server
-    block until either the build finishes OR the wait expires. Use
-    wait_seconds=30 as a default — you get the final result if it finishes
-    in that window, otherwise one "still running" response so you know to
-    call again. Do NOT poll faster than this; rapid polling wastes turns
-    without giving the build time to make progress. wait_seconds=0 returns
-    immediately (the legacy non-blocking poll).
-
-    `color_scale` ("linear" default, or "log") and `layer_style` ("fill"
-    default, or "fill-extrusion") restyle the recipe returned on completion,
-    exactly as in register_hex_tiles — pass them here so a build you polled
-    comes back already styled, without a second register call.
-
-    Returns one of:
-    - {hash, tile_url_template, status: "done", bounds, value_stats, ...} —
-      pyramid is on disk and renderable. Use bounds + value_stats with the
-      map client (fit_bounds, palette domain).
-    - {hash, tile_url_template, status: "running", elapsed_seconds} —
-      still building. Call again with wait_seconds=30.
-    - {hash, tile_url_template, status: "failed", error} — build raised.
-      You may re-submit register_hex_tiles with adjusted parameters.
-    - {hash, tile_url_template, status: "unknown"} — no record of this hash
-      in the current server process and no completed tileset on disk. The
-      hash may be for a different server, or the build may never have
-      started. Re-submit register_hex_tiles to (re-)start it.
-
-    Idempotent — safe to call repeatedly. Hash is the value returned by
-    register_hex_tiles.
+    Returns `status`:
+    - "done": as from register_hex_tiles, with `tile_url_template`, `bounds`
+      and `value_stats`.
+    - "running": call again with wait_seconds=30.
+    - "failed": `error` has the message; you may re-submit
+      register_hex_tiles with adjusted parameters.
+    - "unknown": no record of this hash on this server; re-submit
+      register_hex_tiles.
     """
     # Sync core, kept for direct unit testing. Loops over the one-shot check
     # with time.sleep; the served tool is the async wrapper below.
