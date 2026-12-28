@@ -428,12 +428,12 @@ class TestToolInjectedContext:
         `glob-carbon-in-state-h0-not-boundary`)."""
         from server import H3_RAW, TOOL_INJECTED_CONTEXT
         # h0-is-not-a-boundary warning
-        assert "never a spatial or boundary filter" in H3_RAW
+        assert "never a boundary filter" in H3_RAW
         # region-subset section + the robust IN-subquery form lead
         assert "Subsetting a dataset to a region" in H3_RAW
         assert "IN (SELECT" in H3_RAW
         # and it actually reaches the model (injected into the query tool context)
-        assert "never a spatial or boundary filter" in TOOL_INJECTED_CONTEXT
+        assert "never a boundary filter" in TOOL_INJECTED_CONTEXT
 
 
 class TestPromptFunction:
