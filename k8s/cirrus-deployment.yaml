@@ -89,6 +89,14 @@ spec:
           value: "s3://private-tiles"
         - name: TILE_BUCKET_PRIVATE
           value: "1"
+        # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
+        # Optional, so a namespace without the Secret starts with plain names.
+        - name: TILE_NAME_KEY
+          valueFrom:
+            secretKeyRef:
+              name: tile-name-key
+              key: TILE_NAME_KEY
+              optional: true
         - name: TILE_WRITE_ENDPOINT
           value: "rustfs-s3.rustfs.svc.cluster.local:9000"
         - name: TILE_WRITE_USE_SSL
