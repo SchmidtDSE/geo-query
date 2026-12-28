@@ -130,6 +130,14 @@ spec:
           value: "s3://private-tiles-biodiversity/prod"
         - name: TILE_BUCKET_PRIVATE
           value: "1"
+        # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
+        # Optional, so a namespace without the Secret starts with plain names.
+        - name: TILE_NAME_KEY
+          valueFrom:
+            secretKeyRef:
+              name: tile-name-key
+              key: TILE_NAME_KEY
+              optional: true
         # In-cluster rustfs (plain http, path-style): ~4 ms a request against
         # ~100 ms through the public host (glen-ops#393). The egress policy
         # admits only this pod's port 9000.
