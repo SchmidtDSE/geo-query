@@ -330,6 +330,26 @@ def analyst_persona() -> str:
 # -------------------------------------------------------------------------
 SECRET_FUNCTIONS = re.compile(r"\b(duckdb_secrets|which_secret)\b", re.IGNORECASE)
 
+# A file reader (or a bare FROM) whose path is a GeoTIFF (#649). These calls
+# fail or run to the time limit on a multi-GB COG; a model that says "pixel"
+# can spend hours on them. Matches the call, not the extension, so a query that
+# only mentions a .tif path (a STAC asset search) still runs.
+_TIFF_PATH = r"\[?\s*'[^']*\.tiff?(?:\?[^']*)?'"
+GEOTIFF_READ = re.compile(
+    r"(?:\b(?:read_blob|read_text|read_json\w*|read_ndjson\w*|read_csv\w*|sniff_csv"
+    r"|read_parquet|parquet_\w+|st_read(?:_meta)?)\s*\(\s*" + _TIFF_PATH +
+    r"|\bFROM\s+" + _TIFF_PATH + r")",
+    re.IGNORECASE)
+GEOTIFF_READ_ERROR = (
+    "SQL Error: GeoTIFF (.tif) files can't be read with SQL here. Use the dataset's H3 "
+    "hex parquet, which holds the same pixels reduced to hex cells; for the area of each "
+    "class in a categorical raster, use its hex-fractions asset.")
+
+
+def geotiff_read_error(sql: str) -> str | None:
+    """GEOTIFF_READ_ERROR when `sql` reads a GeoTIFF with a file function, else None."""
+    return GEOTIFF_READ_ERROR if GEOTIFF_READ.search(sql) else None
+
 
 
 
@@ -344,6 +364,9 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
     # proxy injected for this query. The secrets belong to the deployment.
     if SECRET_FUNCTIONS.search(sql_query):
         return "SQL Error: duckdb_secrets() and which_secret() are not available here: the S3 secrets belong to the deployment."
+    refusal = geotiff_read_error(sql_query)
+    if refusal:
+        return refusal
     # A granted private source whose key files cannot be read is refused by
     # name, rather than failing as an opaque S3 error (#639).
     refusal = unavailable_source_error(CALLER_TOKEN.get(), sql_query)
@@ -853,7 +876,7 @@ def register_hex_tiles(
     except TileStoreError as e:
         return {"status": "failed", "error": str(e)}
     grantee = CALLER_TOKEN.get() if store.private else ""
-    refusal = unavailable_source_error(grantee, sql)
+    refusal = geotiff_read_error(sql) or unavailable_source_error(grantee, sql)
     if refusal:
         return {"status": "failed", "error": refusal.removeprefix("SQL Error: ")}
     # A fresh connection per call, closed on return (#519). The probes run the
