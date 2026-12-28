@@ -1266,3 +1266,120 @@ class TestTileWriteSplit:
         )
         assert result["value_columns"] == ['a"b']
         assert result["value_stats"]['a"b']["by_res"]["5"]["max"] == 2.0
+
+
+class TestModeAgg:
+    """agg="MODE": the dominant class per hex at every zoom (#638)."""
+
+    P5 = "h3_latlng_to_cell(37.8, -122.3, 5)"
+
+    def _levels(self, con, bucket, result, col, levels):
+        return {
+            res: dict(con.sql(
+                f"SELECT h, {col} FROM read_parquet("
+                f"'{bucket}/hex/{result['hash']}/res={res}/**/*.parquet')"
+            ).fetchall())
+            for res in levels
+        }
+
+    def _children_sql(self, assign):
+        """The res-6 children of P5, in order, each given a class from `assign`
+        (a list of SQL literals; children past its end are left out)."""
+        cases = " ".join(f"WHEN {i} THEN {v}" for i, v in enumerate(assign))
+        return (
+            "SELECT h6, CASE i " + cases + " END AS cls FROM ("
+            f"  SELECT UNNEST(h3_cell_to_children({self.P5}, 6)) AS h6,"
+            "         generate_subscripts(h3_cell_to_children(" + self.P5 + ", 6), 1) - 1 AS i"
+            f") WHERE i < {len(assign)}"
+        )
+
+    def test_parent_takes_the_dominant_class_where_avg_invents_one(self, local_bucket, h3_conn):
+        sql = self._children_sql([1, 1, 1, 1, 5, 5, 5])
+        parent = h3_conn.sql(f"SELECT {self.P5}").fetchall()[0][0]
+        out = {}
+        for agg in ("MODE", "AVG"):
+            r = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=4,
+                                   agg=agg, zoom_offset=-1)
+            out[agg] = self._levels(h3_conn, local_bucket, r, "cls", (5,))[5][parent]
+        assert out["MODE"] == 1
+        assert out["AVG"] == pytest.approx(19 / 7)  # a class that is not there
+
+    def test_coarse_levels_weigh_classes_by_finest_cells(self, local_bucket, h3_conn):
+        # Under P5: res-6 child X holds 5 res-7 cells of class 9; children Y and
+        # Z hold one res-7 cell of class 2 each. At res 6, X=9, Y=2, Z=2, so a
+        # mode of modes says 2; by area class 9 dominates (5 cells to 2).
+        sql = f"""
+            WITH kids AS (
+              SELECT UNNEST(h3_cell_to_children({self.P5}, 6)) AS h6
+            ), ranked AS (
+              SELECT h6, row_number() OVER (ORDER BY h6) AS k FROM kids
+            )
+            SELECT UNNEST(h3_cell_to_children(h6, 7)[1:5]) AS h7, 9 AS cls FROM ranked WHERE k = 1
+            UNION ALL
+            SELECT h3_cell_to_children(h6, 7)[1] AS h7, 2 AS cls FROM ranked WHERE k IN (2, 3)
+        """
+        parent = h3_conn.sql(f"SELECT {self.P5}").fetchall()[0][0]
+        r = register_hex_tiles(con=h3_conn, sql=sql, finest_res=7, min_res=4,
+                               agg="MODE", zoom_offset=-1)
+        levels = self._levels(h3_conn, local_bucket, r, "cls", (6, 5, 4))
+        assert sorted(levels[6].values()) == [2, 2, 9]
+        assert levels[5][parent] == 9
+        assert list(levels[4].values()) == [9]
+
+    def test_ties_go_to_the_smallest_class(self, local_bucket, h3_conn):
+        sql = self._children_sql([7, 7, 3, 3])
+        parent = h3_conn.sql(f"SELECT {self.P5}").fetchall()[0][0]
+        r = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=5,
+                               agg="MODE", zoom_offset=-1)
+        assert self._levels(h3_conn, local_bucket, r, "cls", (5,))[5][parent] == 3
+
+    def test_finest_cell_keeps_its_most_common_row(self, local_bucket, h3_conn):
+        cell = "h3_latlng_to_cell(37.8, -122.3, 6)"
+        sql = (f"SELECT {cell} AS h6, cls FROM (VALUES (3), (3), (7), (NULL)) t(cls)")
+        r = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=5,
+                               agg="MODE", zoom_offset=-1)
+        assert list(self._levels(h3_conn, local_bucket, r, "cls", (6,))[6].values()) == [3]
+
+    def test_string_classes_build_a_match_recipe(self, local_bucket, h3_conn):
+        sql = self._children_sql(["'forest'"] * 4 + ["'water'"] * 2)
+        r = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=4,
+                               agg="MODE", zoom_offset=-1)
+        stats = r["value_stats"]["cls"]
+        assert stats["classes"] == [{"value": "forest", "count": 4},
+                                    {"value": "water", "count": 2}]
+        assert stats["n_classes"] == 2
+        assert stats["by_res"]["5"] == {"n_classes": 1, "top": "forest"}
+        assert "suggested_scale" not in stats
+        color = r["layer"]["paint"]["fill-color"]
+        assert color[0] == "match" and color[1] == ["get", "cls"]
+        assert color[2] == "forest" and color[4] == "water"
+        # The tiles carry only the class, not the per-class counts.
+        cols = h3_conn.sql(
+            f"SELECT * FROM read_parquet('{local_bucket}/hex/{r['hash']}/res=5/**/*.parquet') LIMIT 0"
+        ).columns
+        assert set(cols) == {"h", "h0", "cls", "res"}
+
+    def test_cache_hit_carries_classes(self, local_bucket, h3_conn):
+        sql = self._children_sql([1, 1, 2])
+        first = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=5,
+                                   agg="MODE", zoom_offset=-1)
+        second = register_hex_tiles(con=h3_conn, sql=sql, finest_res=6, min_res=5,
+                                    agg="MODE", zoom_offset=-1)
+        assert second["cache_hit"] is True
+        assert second["value_stats"] == first["value_stats"]
+        assert second["layer"] == first["layer"]
+
+    def test_mode_takes_one_class_column(self):
+        with pytest.raises(ValueError, match="exactly one class column"):
+            build_pyramid_statements(
+                user_sql="SELECT 1", finest_res=6, min_res=4, agg="MODE",
+                value_columns=["a", "b"], h3_column="h6", output_uri="/tmp/x/",
+            )
+
+    def test_class_cap_and_note(self):
+        from tiles.pyramid import _class_color_expr, _CLASS_FALLBACK_COLOR
+        expr = _class_color_expr("c", [{"value": i, "count": 1} for i in range(12)])
+        assert len(expr) == 3 + 2 * 12
+        assert expr[2 + 2 * 10 + 1] == expr[2 + 1]  # the palette repeats after ten
+        assert expr[-1] == _CLASS_FALLBACK_COLOR
+        assert _class_color_expr("c", []) == _CLASS_FALLBACK_COLOR

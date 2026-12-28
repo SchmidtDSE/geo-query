@@ -1899,3 +1899,22 @@ class TestPrivateTileStores:
         assert self._as("app-a", server.get_hex_tile_status, hash=h)["status"] == "done"
         # Another caller polls its own (public) store and finds nothing.
         assert self._as("app-b", server.get_hex_tile_status, hash=h)["status"] == "unknown"
+
+
+class TestRenderOptsOnClassTilesets:
+    def test_mode_keeps_its_match_recipe_and_says_why(self):
+        """color_scale and layer_style do not restyle a MODE tileset: it keeps
+        one color per class, and render_note says the options do not apply (#638)."""
+        from server import _apply_render_opts
+        from tiles.pyramid import render_recipe
+        meta = {
+            "status": "done", "finest_res": 6, "tile_url_template": "http://t/{z}/{x}/{y}.pbf",
+            "value_columns": ["cls"],
+            "value_stats": {"cls": {"classes": [{"value": 1, "count": 3}], "n_classes": 1,
+                                    "by_res": {"6": {"n_classes": 1, "top": 1}}}},
+        }
+        meta.update(render_recipe(meta, meta["tile_url_template"]))
+        out = _apply_render_opts(dict(meta), "log", "fill-extrusion")
+        assert out["layer"] == meta["layer"]
+        assert out["layer"]["paint"]["fill-color"][0] == "match"
+        assert "MODE" in out["render_note"]

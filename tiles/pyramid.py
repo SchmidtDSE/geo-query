@@ -60,6 +60,69 @@ def _phase_1_select(user_sql: str, qh: str, phase1_values: str, finest_res: int)
     )
 
 
+def _mode_phase_1_select(user_sql: str, qh: str, qc: str, finest_res: int) -> str:
+    """The SELECT inside phase 1 for MODE: the most common class among the
+    caller's rows in each finest cell, ties to the smallest class."""
+    return (
+        f"  WITH src AS (\n"
+        f"    SELECT *, CAST(h3_cell_to_parent({qh}, 0) AS BIGINT) AS h0\n"
+        f"    FROM (\n{user_sql}\n    )\n"
+        f"  ),\n"
+        f"  per_class AS (\n"
+        f"    SELECT {qh} AS h, h0, {qc} AS v, COUNT(*) AS n\n"
+        f"    FROM src WHERE {qc} IS NOT NULL\n"
+        f"    GROUP BY 1, 2, 3\n"
+        f"  )\n"
+        f"  SELECT h,\n"
+        f"         h0,\n"
+        f"         first(v ORDER BY n DESC, v ASC) AS {qc},\n"
+        f"         {finest_res} AS res\n"
+        f"  FROM per_class\n"
+        f"  GROUP BY 1, 2"
+    )
+
+
+# MODE keeps, per pyramid level, how many finest cells of each class lie under
+# each hex, so a parent's class is the dominant one by area at every zoom and
+# not the mode of its children's modes (#638). These counts live under this
+# prefix of the tileset, which the tile endpoint never reads (it reads res=N/).
+MODE_COUNTS_DIR = "__mode/"
+
+
+def _mode_level_statements(output_uri: str, qc: str, finest_res: int, res: int) -> tuple:
+    """The two COPYs that build one coarser MODE level: the per-class counts of
+    finest cells under each hex at `res`, then the dominant class per hex."""
+    counts_uri = f"{output_uri}{MODE_COUNTS_DIR}"
+    if res == finest_res - 1:
+        # Each finest cell counts once, for its own class.
+        counts_src = (
+            f"  SELECT h3_cell_to_parent(h, {res}) AS h, h0, {qc} AS v, COUNT(*) AS n,\n"
+            f"         {res} AS res\n"
+            f"  FROM read_parquet('{output_uri}res={res + 1}/**/*.parquet', hive_partitioning=true)\n"
+            f"  GROUP BY 1, 2, 3"
+        )
+    else:
+        counts_src = (
+            f"  SELECT h3_cell_to_parent(h, {res}) AS h, h0, v, SUM(n) AS n,\n"
+            f"         {res} AS res\n"
+            f"  FROM read_parquet('{counts_uri}res={res + 1}/*.parquet', hive_partitioning=true)\n"
+            f"  GROUP BY 1, 2, 3"
+        )
+    counts = (
+        "COPY (\n" + counts_src + f"\n) TO '{counts_uri}' "
+        f"(FORMAT PARQUET, PARTITION_BY (res), OVERWRITE_OR_IGNORE)"
+    )
+    level = (
+        "COPY (\n"
+        f"  SELECT h, h0, first(v ORDER BY n DESC, v ASC) AS {qc}, {res} AS res\n"
+        f"  FROM read_parquet('{counts_uri}res={res}/*.parquet', hive_partitioning=true)\n"
+        f"  GROUP BY 1, 2\n"
+        f") TO '{output_uri}' "
+        f"(FORMAT PARQUET, PARTITION_BY (res), OVERWRITE_OR_IGNORE)"
+    )
+    return counts, level
+
+
 def build_pyramid_statements(
     user_sql: str,
     finest_res: int,
@@ -100,8 +163,15 @@ def build_pyramid_statements(
     parent's share is the share of its whole area (#431 item 7). Each Phase 2
     step goes down one resolution, so the divisor is the child count: 7, or 6
     under a pentagon.
+
+    MODE is for a class column (integer or string). The finest level keeps the
+    most common class among the SQL's rows per cell. Each coarser level keeps
+    the class covering the most finest cells under the hex, ties to the
+    smallest class, using per-class counts written under MODE_COUNTS_DIR. Each
+    of its Phase 2 entries is a tuple of two statements (counts, then level).
+    MODE takes exactly one class column.
     """
-    _VALID_AGG = {"AVG", "SUM", "MIN", "MAX", "COUNT", "COUNT_DISTINCT", "SHARE"}
+    _VALID_AGG = {"AVG", "SUM", "MIN", "MAX", "COUNT", "COUNT_DISTINCT", "SHARE", "MODE"}
     agg_upper = agg.upper()
     if agg_upper not in _VALID_AGG:
         raise ValueError(f"agg must be one of {_VALID_AGG}, got {agg!r}")
@@ -112,6 +182,23 @@ def build_pyramid_statements(
         )
 
     qh = _ident(h3_column)
+
+    if agg_upper == "MODE":
+        if len(value_columns) != 1:
+            raise ValueError(
+                "agg='MODE' takes exactly one class column after the H3 index; "
+                f"got {len(value_columns)}. Register one tileset per class column."
+            )
+        qc = _ident(value_columns[0])
+        statements = [
+            "COPY (\n"
+            + _mode_phase_1_select(user_sql, qh, qc, finest_res)
+            + f"\n) TO '{output_uri}' "
+            f"(FORMAT PARQUET, PARTITION_BY (res, h0), OVERWRITE_OR_IGNORE)"
+        ]
+        for res in range(finest_res - 1, min_res - 1, -1):
+            statements.append(_mode_level_statements(output_uri, qc, finest_res, res))
+        return statements
 
     # Per-agg expressions at finest (Phase 1, aggregating raw source rows)
     # and at parent levels (Phase 2, rolling up the previous resolution).
@@ -322,6 +409,33 @@ def _height_ramp_stops(vmin: float, vmax: float, color_scale: str, height_max: f
     return stops
 
 
+# A fixed qualitative palette for class maps (Tableau 10). Classes beyond ten
+# reuse it in order, so neighbouring classes in the list still differ.
+_CLASS_PALETTE = (
+    "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f",
+    "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac",
+)
+_CLASS_FALLBACK_COLOR = "#cccccc"
+
+
+def _class_color_expr(col: str, classes: list) -> list | str:
+    """A MapLibre `match` on the class column, one palette color per class.
+    `match` labels must all be strings or all numbers, so mixed lists (which a
+    single DuckDB column cannot produce) are not handled."""
+    if not classes:
+        return _CLASS_FALLBACK_COLOR
+    pairs: list = []
+    for i, c in enumerate(classes):
+        pairs.extend([c["value"], _CLASS_PALETTE[i % len(_CLASS_PALETTE)]])
+    return ["match", ["get", col], *pairs, _CLASS_FALLBACK_COLOR]
+
+
+def is_class_tileset(meta: dict) -> bool:
+    """True for a MODE tileset, whose value_stats list classes, not min/max."""
+    cols = meta.get("value_columns") or []
+    return bool(cols) and "classes" in meta.get("value_stats", {}).get(cols[0], {})
+
+
 def render_recipe(
     meta: dict,
     tile_url_template: str,
@@ -329,7 +443,8 @@ def render_recipe(
     layer_style: str = "fill",
 ) -> dict:
     """Return {source, layer}: a paste-ready MapLibre vector tile source + layer
-    with a viridis color ramp over the first value column.
+    with a viridis color ramp over the first value column, or for a MODE
+    tileset a `match` with one color per class.
 
     color_scale ∈ {"linear", "log"} controls how the ramp is spread across the
     data domain; anything other than "log" is treated as linear.
@@ -338,14 +453,21 @@ def render_recipe(
     3D extrusion whose height also encodes the value; anything other than
     "fill-extrusion" is treated as "fill"."""
     col = meta["value_columns"][0]
+    source = {"type": "vector", "tiles": [tile_url_template], "minzoom": 0, "maxzoom": 14}
+    source_layer = meta.get("layer_name", MVT_LAYER_NAME)
+    if is_class_tileset(meta):
+        # A class map: one color per class. color_scale and layer_style do
+        # not apply (_apply_render_opts says so in render_note).
+        classes = meta["value_stats"][col]["classes"]
+        paint = {"fill-color": _class_color_expr(col, classes), "fill-opacity": 0.7}
+        return {"source": source,
+                "layer": {"type": "fill", "source-layer": source_layer, "paint": paint}}
     by_res = meta.get("value_stats", {}).get(col, {}).get("by_res", {})
     stats = by_res.get(str(meta["finest_res"])) or (next(iter(by_res.values())) if by_res else None)
     vmin = stats["min"] if stats and stats.get("min") is not None else 0
     vmax = stats["max"] if stats and stats.get("max") is not None else vmin
     if vmax == vmin:
         vmax = vmin + 1  # degenerate domain — keep the interpolate stops distinct
-    source = {"type": "vector", "tiles": [tile_url_template], "minzoom": 0, "maxzoom": 14}
-    source_layer = meta.get("layer_name", MVT_LAYER_NAME)
     color_stops = ["interpolate", ["linear"], ["get", col], *_color_ramp_stops(vmin, vmax, color_scale)]
     if layer_style == "fill-extrusion":
         paint = {
@@ -694,6 +816,49 @@ def _stream_phase_1(con, writer_con, phase_1: str, output_uri: str) -> None:
 _PHASE_1_BATCH_ROWS = 1_000_000
 
 
+# The most classes listed in a MODE tileset's value_stats and colored in its
+# recipe. More than this is unusual for a class map; the rest are counted in
+# n_classes and drawn in the fallback color.
+_MODE_CLASS_CAP = 50
+
+
+def _mode_value_stats(con, output_uri: str, col: str, stat_levels, finest_res: int) -> dict:
+    """value_stats for a MODE tileset: the classes at the finest level with the
+    number of finest cells each holds, most common first, capped at
+    _MODE_CLASS_CAP; and per level, the number of classes and the most common."""
+    qc = _ident(col)
+
+    def counts(res):
+        uri = f"{output_uri}res={res}/**/*.parquet"
+        return con.sql(
+            f"SELECT {qc} AS v, COUNT(*) AS n FROM read_parquet('{uri}') "
+            f"WHERE {qc} IS NOT NULL GROUP BY 1 ORDER BY n DESC, v ASC"
+        ).fetchall()
+
+    def jsonable(v):
+        return float(v) if isinstance(v, Decimal) else v
+
+    by_res = {}
+    for res in stat_levels:
+        rows = counts(res)
+        by_res[str(res)] = {
+            "n_classes": len(rows),
+            "top": jsonable(rows[0][0]) if rows else None,
+        }
+    finest = counts(finest_res)
+    stats = {
+        "classes": [{"value": jsonable(v), "count": n} for v, n in finest[:_MODE_CLASS_CAP]],
+        "n_classes": len(finest),
+        "by_res": by_res,
+    }
+    if len(finest) > _MODE_CLASS_CAP:
+        stats["classes_note"] = (
+            f"Only the {_MODE_CLASS_CAP} most common of {len(finest)} classes are "
+            "listed and colored; the rest draw in the fallback color."
+        )
+    return {col: stats}
+
+
 def build_hex_tiles(
     con: duckdb.DuckDBPyConnection,
     plan: dict,
@@ -774,7 +939,8 @@ def build_hex_tiles(
     # Phase 2: build parent resolutions.
     for i, stmt in enumerate(statements[1:], start=1):
         s0 = time.perf_counter()
-        con.sql(stmt)
+        for one in (stmt if isinstance(stmt, tuple) else (stmt,)):
+            con.sql(one)
         dt = time.perf_counter() - s0
         copy_seconds += dt
         print(
@@ -785,7 +951,9 @@ def build_hex_tiles(
     stats_t0 = time.perf_counter()
     stat_levels = range(min_res, finest_res + 1)
     value_stats = {}
-    for col in value_columns:
+    if agg.upper() == "MODE":
+        value_stats = _mode_value_stats(con, output_uri, value_columns[0], stat_levels, finest_res)
+    for col in ([] if agg.upper() == "MODE" else value_columns):
         by_res = {}
         for res in stat_levels:
             # Recursive glob — h0 hive sub-partitions live under res=N/.

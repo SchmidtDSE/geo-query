@@ -107,6 +107,26 @@ class TestServeTile:
         assert expected in r.content, f"layer name {layer_name!r} not found in MVT bytes"
 
 
+    def test_mode_tileset_serves_string_classes(self, app_with_tiles, local_bucket):
+        # #638: a MODE tileset of a string class column serves at fine and
+        # coarse zoom, carrying the class names and not the per-class counts.
+        con = app_with_tiles.state.tile_con
+        user_sql = """
+            SELECT h3_latlng_to_cell(lat, lng, 5) AS h5,
+                   CASE WHEN lat < 37.5 THEN 'forest' ELSE 'water' END AS cover
+            FROM (SELECT 36 + random()*3 AS lat, -121 - random()*3 AS lng FROM range(500))
+        """
+        result = register_hex_tiles(
+            con=con, sql=user_sql, finest_res=5, min_res=2, agg="MODE", zoom_offset=4,
+        )
+        client = TestClient(app_with_tiles)
+        for z, x, y in ((5, 5, 12), (2, 0, 1)):
+            r = client.get(f"/tiles/hex/{result['hash']}/{z}/{x}/{y}.pbf")
+            assert r.status_code == 200, (z, x, y)
+            assert b"cover" in r.content and (b"forest" in r.content or b"water" in r.content)
+            assert b"__mode" not in r.content
+
+
 class TestTileEdgeSeams:
     def test_boundary_hex_emitted_into_neighbor_tiles(self, app_with_tiles, local_bucket):
         # Seam fix (#188): a hex whose *center* lands in one tile but whose body
