@@ -82,7 +82,6 @@ EXECUTABLE = {
     # [3] feature centroid via h3_cell_to_lat/lng
     "h3-guide.md:c39c327be6": {"<hex parquet path>": ECO8, "<feature filter>": "nland > 0"},
     # [5] DESCRIBE — which resolution columns exist
-    "h3-guide.md:7a099891c4": {"<STAC_PATH>": ECO8},
     # [8] value masked to a state via IN (h0) + IN (h8) subqueries
     "h3-guide.md:3b2c2a2998": {"<value_hex>": CARBON, "<census_state_hex>": CENSUS},
     # [9] same, via SEMI JOIN (the recommended mask-before-aggregate form)
@@ -196,13 +195,12 @@ FRAGMENTS = {
     # --- h3-guide.md ---
     "h3-guide.md:523cd143ac": "two-query block; the per-group form needs a literal `state` column not present in a clean mapping",
     "h3-guide.md:da9876be19": "incomplete — `FROM ...` ellipsis (great-circle distance illustration)",
-    "h3-guide.md:69b6d2e18e": "bare JOIN clauses over undefined dataset_a/b, wdpa/gfw (resolution-conversion idiom)",
+    "h3-guide.md:fa019587f5": "bare JOIN clause over undefined dataset_a/b (resolution-conversion idiom)",
     "h3-guide.md:598ddf3355": "needs dataset-specific columns (_cng_fid, amount, state_id); no representative mapping",
     "h3-guide.md:e2dfe983ec": "CTE fragment referencing an undefined `flat_funding` relation",
     "h3-guide.md:e9f7c24138": "CTE fragment referencing undefined `countries`/`carbon_data` relations (one fraction per native cell)",
     "h3-guide.md:db0d89b068": "two-query block over generic `value`/`class` columns (SUM vs MODE illustration)",
     "h3-guide.md:b774ac61d1": "single-layer fractional overlay over a literal `class` column; no mapped dataset uses that column name (cwhr13 uses `whr13num`)",
-    "h3-guide.md:1ccc1fb7d7": "references an undefined `mask` relation (DPP mask-first illustration)",
     "h3-guide.md:ae094c7f8c": "COPY to a write path with a `SELECT ...` ellipsis (export idiom)",
     # --- query-optimization.md ---
     "query-optimization.md:2f7793ba77": "bare JOIN clause (include-h0-in-join idiom)",

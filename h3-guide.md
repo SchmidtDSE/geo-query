@@ -4,9 +4,9 @@
 **Always use H3 hex datasets for filtering and joining — never spatial predicates on GeoParquet.**
 When a dataset's STAC metadata lists a GeoParquet file and a `/hex/` asset, the GeoParquet is for feature attributes (names, ids, measured columns); every spatial step (overlap, containment, coverage share, area, distance) uses the `/hex/` asset. Never use `ST_Within`, `ST_Intersects`, `ST_Contains`, or similar predicates to filter or join large datasets — on these global files they run for hours, cannot be stopped, and a fast test on a few rows does not predict the full query. (Only exception: clipping line mileage to an AOI boundary — see Problem 4. It never applies to polygons, areas or distances.)
 
-If you browse the catalog and only find a GeoParquet with no hex equivalent, **say so** rather than falling back to spatial predicates. A missing hex version is a data pipeline gap (not something to work around silently).
+If a dataset has only a GeoParquet and no hex asset, **say so** rather than falling back to spatial predicates.
 
-**This is an interactive tool; a person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks. (PAD-US res-10 hex area matched the vector union for Nevada within 0.1%.)
+**A person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks.
 
 ## Percent of A that is B
 <!-- prov: issue=#563,#589,#431,#609 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning,deepseek,glm-5.3,qwen4,mimo added=2026-12-04 cell=car-31-ace-wetland-presence,tpl-almanac-co-wui-share,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
@@ -36,11 +36,9 @@ B's fraction is a share of B's own cell, so it reaches A's cell only through `b_
 ## The H3 Data Model
 <!-- prov: issue=#92,#93,#549 models=unrecorded added=2026-04-21 cell=background tier=core -->
 
-All datasets are already stored as H3 hex parquet in the STAC catalog — no conversion is needed. Understanding the origin of each dataset explains the structure you will encounter when you query it.
+All datasets are already stored as H3 hex parquet — no conversion is needed.
 
-**Vector datasets** (protected areas, districts, parcels) were built by tiling each source polygon into the H3 cells it covers — one row per (feature, hex-cell) pair. A single protected area covering 500 cells has 500 rows, all sharing the same `_cng_fid` and identical feature-level attributes. `_cng_fid` is the universal feature identifier added by CNG processing and is present on all vector hex datasets.
-
-Some vector datasets also carry `cover_frac`, the share of each cell's area inside the feature.
+**Vector datasets** (protected areas, districts, parcels) have one row per (feature, hex cell): a protected area covering 500 cells has 500 rows, all sharing its `_cng_fid` (the feature id on every vector hex dataset) and its feature-level attributes. Some also carry `cover_frac`, the share of each cell's area inside the feature.
 
 **Raster datasets** (land cover, carbon, population, elevation) hold one value per H3 cell at their native resolution, reduced when the asset was built; the STAC description names the reducer. These datasets have no `_cng_fid`. Categorical rasters may also ship a `*-hex-fractions` asset with one row per class per cell (Problem 3).
 
@@ -49,18 +47,14 @@ All spatial operations are hex joins — two datasets overlap wherever their hex
 ## Resolution Direction
 <!-- prov: issue=#45 models=unrecorded added=2026-04-06 cell=background tier=core -->
 
-**Higher H3 resolution numbers are finer (smaller cells); lower numbers are coarser (larger cells).** h0 is the coarsest (~1000 km edge length); h15 is the finest. A higher-resolution cell is always a *child* of a lower-resolution cell — never the reverse.
-
-- h8 cells are children of h6 cells, not parents
-- If a dataset is indexed at h6, it has no h8 column and no h8_parent column
-- Always check the dataset schema for available resolution columns before writing a join
+**Higher H3 resolution numbers are finer (smaller cells).** h0 is the coarsest (~1000 km edge); h15 is the finest. h8 cells are *children* of h6 cells, never parents. A dataset indexed at h6 has no h8 column; read the resolution columns from the schema before writing a join.
 
 ## Key Facts
 <!-- prov: issue=#35,#549 models=unrecorded added=2026-05-28 cell=background tier=core -->
 
 - Always report **areas** (km², acres, etc.), never raw hex counts
-- For nationwide/global aggregates over millions of cells, `APPROX_COUNT_DISTINCT(hN)` is fast and accurate to ~1–2%. For per-group breakdowns (per-state, per-class, per-county, per-district) where each group has fewer than ~1M distinct cells, use `COUNT(DISTINCT hN)` instead — DuckDB's HLL error grows steeply at smaller cardinalities and compounds inside `GROUP BY` (real-world per-group errors of +30% have been observed). Total scan size matters less than per-group cell count.
-- **Never SUM a feature's area or length column over hex rows** (ACRES, GIS_Acres, area_ha, `length_*`): the source feature's total repeats on every cell it covers, so `SUM(ACRES)` is wrong by 10³–10⁶×. For a feature's own total, sum the column over `DISTINCT _cng_fid` (optimization rule 8). For the area covered by overlapping features, count each cell once: weight it by `cover_frac` where the dataset has one (Problem 2), otherwise count distinct cells × cell area.
+- `APPROX_COUNT_DISTINCT(hN)` (~1–2% error) only for global totals over millions of cells. Per group (state, class, county) with under ~1M cells each, use `COUNT(DISTINCT hN)`: the approximate count's error reaches +30% per group.
+- **Never SUM a feature's area or length column over hex rows** (ACRES, GIS_Acres, area_ha, `length_*`): the feature's total repeats on every cell it covers. For a feature's own total, sum it over `DISTINCT _cng_fid` (optimization rule 8). For the area covered by overlapping features, count each cell once: weight it by `cover_frac` where the dataset has one (Problem 2), otherwise distinct cells × cell area.
 
 ## Area Conversion
 <!-- prov: issue=#163,#259,#288,#563 models=gemma,qwen3,qwen3-small,deepseek-v4-flash added=2026-11-28 cell=units-acres,cell-count-units,carbon-cell-is-total tier=core -->
@@ -106,9 +100,7 @@ WHERE <feature filter>;
 ## Distance Between Hexes
 <!-- prov: issue=#168,#228,#522,#563,#589 models=glm-5,kimi,minimax-m2,deepseek-v4-flash,qwen3.6-35b-a3b,deepseek-nimbus,gemma added=2026-12-02 cell=bosl-nearest-fishing-jarvis,orig-vents-near-ebsa tier=core -->
 
-`h3_great_circle_distance` measures between two coordinate pairs, not cell
-indices. To get the distance between two hex cells, convert each to its center
-first with `h3_cell_to_lat` / `h3_cell_to_lng`:
+`h3_great_circle_distance` takes two coordinate pairs, not cells; convert each cell to its center first:
 
 ```sql
 SELECT h3_great_circle_distance(
@@ -121,12 +113,9 @@ FROM ...
 Units: `'km'`, `'m'`, or `'rads'`.
 
 **Within a distance ("near", "within N km of").** Expand each feature's cells with
-`h3_grid_disk`, keep the cells whose centers are within the distance, then join on
-the cell like any overlap. Size k as one ring per average edge length,
-`ceil(<km> / h3_get_hexagon_edge_length_avg(<res>, 'km'))`: where cells are smaller
-than average, a ring advances little more than one average edge. The disk is only a
-candidate set and elsewhere reaches well past the distance, so the great-circle filter
-is required. Buffer the points, never the area layer:
+`h3_grid_disk`, k = `ceil(<km> / h3_get_hexagon_edge_length_avg(<res>, 'km'))`, keep the
+cells whose centers pass the great-circle filter (the disk alone overshoots), then join on
+the cell like any overlap. Buffer the points, never the area layer:
 
 ```sql
 WITH pts AS (
@@ -155,14 +144,7 @@ SEMI JOIN read_parquet('<area hex>') a ON a.h8 = n.h8 AND a.h0 = n.h0;
 ### Step 1: Check for pre-computed parent columns (preferred)
 <!-- prov: issue=#45 models=unrecorded added=2026-04-06 cell=h8-h9-join tier=core -->
 
-Many fine-resolution datasets (e.g. GEBCO h8) already carry pre-computed parent columns (`h7`, `h6`, `h5`, ...). Use these directly — they are faster than calling `h3_cell_to_parent()` on every row. Check the schema first:
-
-```sql
--- Check what resolution columns exist
-DESCRIBE SELECT * FROM read_parquet('<STAC_PATH>') LIMIT 1;
-```
-
-If the finer dataset has the target parent column, use it directly:
+Many fine-resolution datasets (e.g. GEBCO h8) carry pre-computed parent columns (`h7`, `h6`, `h5`, ...) in their schema. Use them directly; they are faster than `h3_cell_to_parent()`:
 
 ```sql
 -- GEBCO (h8-indexed, has h6 column) joined to geomorphology (h6-indexed)
@@ -186,24 +168,16 @@ Use `h3_cell_to_parent()` — not `h3_cell_to_children()` — when the pre-compu
 JOIN dataset_b b
     ON h3_cell_to_parent(a.h8, 4) = b.h4
     AND a.h0 = b.h0  -- include h0 when both sides have it
-
--- WDPA (h9) + GFW fishing effort (h6): convert h9 → h6
-JOIN gfw ON h3_cell_to_parent(wdpa.h9, 6) = gfw.h6
-         AND wdpa.h0 = gfw.h0
 ```
 
-When one side lacks h0, omit it from that side. Prefer hex-partitioned variants (with h0) when available for partition pruning.
-
-Some datasets carry NULL in their finer pre-computed columns for very large features (e.g. IUCN species ranges fill `h8` only for small ranges; larger ranges stop at `h6` or `h5`). Use each feature's finest cell: join the rows that have `h8` on `h8`, the rows with NULL `h8` but a value in `h6` on `h3_cell_to_parent(other.h8, 6) = h6`, and so on down to the coarsest column. Joining every row on its coarsest column credits a whole parent cell to a feature that touches one child, and overcounts coverage. For a dataset whose native resolution is 8 or 9, see *Feature coarser than the overlay layer* under Problem 3.
+Some datasets leave finer columns NULL for large features (e.g. IUCN ranges fill `h8` only for small ranges; larger ones stop at `h6` or `h5`). Use each feature's finest cell: join rows that have `h8` on `h8`, rows with NULL `h8` but a value in `h6` on `h3_cell_to_parent(other.h8, 6) = h6`, and so on. Joining every row on its coarsest column credits a whole parent cell to a feature that touches one child. For a dataset whose native resolution is 8 or 9, see *Feature coarser than the overlay layer* under Problem 3.
 
 ## Subsetting a dataset to a region (state, county, district)
 <!-- prov: issue=#322,#324,#325,#528 models=qwen,nimbus added=2026-07-15 cell=h0-not-a-boundary,region-subset-finest-shared-res,mask-to-state-not-unit-set tier=core -->
 
-**`h0` is the res-0 partition key — a coarse *storage* key, never a spatial or boundary filter.** Each res-0 base cell spans ~4.35 **million** km² (larger than any US state), so `WHERE h0 = …` or `WHERE h0 IN (…)` selects whole base cells, not the region. Florida sits inside a single base cell, so `WHERE h0 = <fl_cell>` renders the entire continental US; California spans two base cells, so `WHERE h0 IN (<ca_cell_1>, <ca_cell_2>)` renders both, far larger than the state. Resolving a region to its base cells (`SELECT DISTINCT h0 … WHERE STUSPS='CA'`) and filtering the value dataset by that `h0` set **alone** is always wrong — it clips to nothing finer than the base cells.
+**`h0` is a storage partition key, never a boundary filter.** A res-0 cell spans ~4.35 million km², larger than any US state, so filtering by a region's `h0` set **alone** selects whole base cells, not the region.
 
-To clip a value dataset (carbon, land cover, biomass — anything under a global `hex/h0=*/`) to a named region, **filter it by the region's hex mask at the finest resolution the two share, keyed on the mask's attribute.** The census state/county hexes are ordinary catalog datasets — find their exact path in the catalog like any other hex dataset.
-
-The most robust form is an `IN` subquery: the attribute filter lives *inside* the subquery, so it can never be misplaced. Pair the `h8 IN (…)` boundary filter with a coarse `h0 IN (…)` prefilter to prune partitions:
+To clip a value dataset (anything under a global `hex/h0=*/`) to a named region, **filter it by the region's hex mask at the finest resolution the two share, keyed on the mask's attribute.** The census state/county hexes are ordinary catalog datasets. Use an `IN` subquery, with the attribute filter inside it, plus an `h0 IN (…)` prefilter to prune partitions:
 
 ```sql
 SELECT c.h8, SUM(c.carbon) AS carbon
@@ -213,9 +187,7 @@ WHERE c.h0 IN (SELECT DISTINCT h0 FROM read_parquet('<census_state_hex>', hive_p
 GROUP BY c.h8;
 ```
 
-Here `h8 IN (…)` is the real boundary (the finest shared resolution); `h0 IN (…)` only prunes which partition files are scanned — see the closing note.
-
-A `SEMI JOIN` to a **pre-filtered mask CTE** is equivalent and also prunes partitions (the MASK BEFORE AGGREGATE rule). Filter the attribute *inside* the CTE and join with `USING` — **never reference the mask's columns in the outer query.** DuckDB `SEMI JOIN` tests row existence only; it does NOT bring the joined table's columns into the outer `SELECT`/`WHERE` scope, so `SEMI JOIN <mask> s … WHERE s.STUSPS='CA'` fails with `Binder Error: Referenced table "s" not found`:
+A `SEMI JOIN` to a **pre-filtered mask CTE** is equivalent (CRITICAL rule 4). Filter the attribute *inside* the CTE and join with `USING`; a `SEMI JOIN` brings none of the mask's columns into the outer query, so never reference them there:
 
 ```sql
 WITH ca AS (
@@ -229,19 +201,15 @@ SEMI JOIN ca USING (h8, h0)    -- do NOT reference ca's columns in SELECT/WHERE
 GROUP BY c.h8;
 ```
 
-Restricting `h0` is legitimate only as a **partition-pruning prefilter paired with a real boundary filter** — the `h8 IN`/mask join above, or an attribute filter on the value dataset itself (see *Scoping by name or feature id* in query-optimization.md). On its own, `h0` narrows which files are scanned; it never clips to the region.
-
 ## Multiple Rows per Hex: Four Different Problems
 <!-- prov: issue=#92,#93 models=unrecorded added=2026-05-28 cell=background tier=core -->
 
 There are **four distinct reasons** a dataset can have multiple rows with the same `h8` value, and they require different fixes:
 
----
-
 ### Problem 1 — Tiling: same feature repeated across many hexes
 <!-- prov: issue=#92,#93,#98,#116 models=unrecorded added=2026-05-30 cell=dedup-protected-hexes,dedup-hexes-before-sum-population,dedup-landvote-id,count-distinct-ramsarid tier=core -->
 
-Every vector polygon is tiled into N hex rows — one per H3 cell it covers — all sharing the same `_cng_fid` and identical feature-level attributes (name, declared acres, funding amount). Summing an attribute directly multiplies it by N; deduplicate to one row per feature first:
+A vector feature's attributes (name, declared acres, funding amount) repeat on each of its N hex rows. Summing an attribute directly multiplies it by N; deduplicate to one row per feature first:
 
 ```sql
 SELECT SUM(amount) FROM (
@@ -251,11 +219,9 @@ SELECT SUM(amount) FROM (
 )
 ```
 
-`_cng_fid` is the universal feature ID on all CNG-processed vector hex datasets. Some datasets also carry a source-specific ID (e.g. `tpl_id`, `GEOID`) for cross-collection joins — check `get_schema`.
+Some datasets also carry a source-specific ID (e.g. `tpl_id`, `GEOID`) for cross-collection joins.
 
-**Cross-collection case: flat table joined to a hex table for spatial assignment**
-
-When the aggregate value lives in a flat (non-hex) table, joining it to a hex table replicates it across N hex rows. Apply the same principle — deduplicate by feature ID — but the `DISTINCT` must be on `(feature_id, geography_id)`, **not on hex coordinates**: hex coordinates are already unique per row, so `DISTINCT (h10, h0, value)` doesn't collapse the per-feature replication. The flat table is joined **last**, after the spatial assignment is deduplicated:
+**A flat (non-hex) value table joined to hex tables:** deduplicate the spatial assignment to `DISTINCT (feature_id, geography_id)` — never on hex columns, which are unique per row — and join the flat table **last**:
 
 ```sql
 site_district AS (
@@ -269,12 +235,10 @@ JOIN flat_funding f USING (tpl_id)
 GROUP BY sd.GEOID
 ```
 
----
-
 ### Problem 2 — Overlapping polygons (vector datasets)
 <!-- prov: issue=#3,#35,#537,#563 models=qwen3.6-35b-a3b added=2026-11-29 cell=dominant-class,dominant-class-per-cell,bio-amazon-basin-carbon-protected,glob-carbon-iplc-unprotected-vs-pa,orig-brazil-first-protected tier=core -->
 
-Some vector datasets store one row per *feature* (e.g. each protected area). Multiple features can cover the same hex, producing duplicate `h8` values. Joining the raw hex table directly inflates downstream aggregates (two features over the same cell sum carbon twice). Reduce it to one fraction per native cell first (WDPA is native h9):
+When features overlap (e.g. protected areas), several rows share a cell, and joining the raw hex table counts that cell once per feature. Reduce it to one fraction per native cell first (WDPA is native h9):
 
 ```sql
 cover AS (
@@ -289,9 +253,7 @@ GROUP BY country
 
 A dataset with no `cover_frac` column reduces to `SELECT DISTINCT <native cell>, h0`, with fraction 1.
 
-**Validation:** Protected percentages must be ≤ 100%. If you see >100%, you're double-counting.
-
----
+A protected percentage over 100% means double counting.
 
 ### Problem 3 — Raster pixels (raster-derived datasets)
 <!-- prov: issue=#3,#309,#355,#367,#549,#649 models=deepseek-v4-flash-0731,glm-5.2,kimi-k3,mistral-5-nano added=2026-08-12 cell=cwhr13-use-fractional-hex-not-mode,fractional-overlay-weight-by-cell-area,h3-presence-mean-not-promote-res8 tier=core -->
@@ -309,7 +271,7 @@ FROM read_parquet('<mode hex>')
 GROUP BY h8, h0
 ```
 
-For categorical **area or composition** ("how much of class X", "percent of the region that is X"), MODE is the wrong tool: a cell holds several classes and MODE keeps only the winner, biasing per-class areas in both directions. Categorical layers increasingly ship a companion **`*-hex-fractions`** asset — a long schema with one `(class, frac)` row per class present in a cell, where `frac` is that class's fractional coverage of the cell, in (0,1]. When it exists (check `get_schema`), use it and weight area by `frac`:
+For categorical **area or composition** ("how much of class X", "percent of the region that is X"), never use MODE: it keeps only each cell's winning class. Use the companion **`*-hex-fractions`** asset when the schema lists one — one `(class, frac)` row per class in a cell, `frac` in (0,1] — and weight area by `frac`:
 
 ```sql
 SELECT class, SUM(frac * h3_cell_area(h10, 'km^2')) AS area_km2
@@ -318,17 +280,15 @@ WHERE class <> <nodata>          -- exclude the no-data class; get its code from
 GROUP BY class;
 ```
 
-`get_schema` names the fractions asset and the no-data code.
-
-**Overlaying a feature with a partial-coverage layer — the weight is fixed by the feature's geometry, and it is the same weight at every resolution.** *(Skip unless you are intersecting one layer with another that only partly covers its cells — e.g. "what percent of each habitat class is conserved".)* Reduce the overlay layer to one coverage fraction per cell, then weight each of the feature's cells by:
+**Overlaying a feature with a partial-coverage layer — the weight is fixed by the feature's geometry, at every resolution.** *(Skip unless one layer only partly covers the other's cells — e.g. "what percent of each habitat class is conserved".)* Reduce the overlay layer to one coverage fraction per cell, then weight each of the feature's cells by:
 
 - **polygon or raster feature → area:** `h3_cell_area(hN, 'km^2')`, or the region land grid's `land_area_km2` where cells are partly ocean or border.
 - **line feature → length, never area:** dedup the feature's `length_*` and length-weight the fraction — see Problem 4.
 - **presence-only layer, no fraction column → the presence flag, averaged over the finer layer's cells:** presence at the finer resolution *is* the fraction.
 
-Two invariants make each branch correct. **Multiply the coverage fractions on both sides** — a cell that is 40% habitat and 30% conserved contributes 0.4 × 0.3, never all-or-nothing — and **carry the weight through both numerator and denominator** (it looks like `h3_cell_area` divides out; it does not, because cells differ in area). The overlay layer's per-cell fraction comes from a companion **`…-hex-weights` asset** when one exists — `get_schema` names it (ca30x30 conserved-areas publishes it at res 10, `w1`–`w4` = the cell's share in GAP status 1–4); otherwise it is the layer's own `frac`. A weights asset covers only its own footprint, so `LEFT JOIN` it and `COALESCE(…, 0)`, and bound the result with a dense **land grid** for the region (California: `ca30x30-ecoregion`) or the denominator picks up cells outside it.
+**Multiply the coverage fractions on both sides** (a cell 40% habitat and 30% conserved contributes 0.4 × 0.3) and **carry the weight through numerator and denominator** (`h3_cell_area` does not divide out; cells differ in area). The overlay's per-cell fraction comes from its **`…-hex-weights` asset** when the schema lists one (ca30x30 conserved-areas: res 10, `w1`–`w4` = share in GAP status 1–4), otherwise from its own `frac`. `LEFT JOIN` a weights asset with `COALESCE(…, 0)`, and bound the denominator with the region's dense **land grid** (California: `ca30x30-ecoregion`).
 
-At the same resolution — feature and overlay both at res 10 — the area weight is `h3_cell_area` and the land grid bounds the denominator:
+Feature and overlay both at res 10:
 
 ```sql
 WITH land AS (   -- dense res-10 land grid bounding the region
@@ -345,9 +305,9 @@ GROUP BY f.whr13num
 ORDER BY pct_conserved;
 ```
 
-Asking about **one** class ("what percent of hardwood woodland is conserved") is the same query with `WHERE f.whr13num = <code>` — keep the `frac × weight × area` product. Joining to the *distinct conserved cells* instead (a `SEMI JOIN` on `(h10, h0)`) counts every partly-conserved cell as fully conserved and overstates the percentage.
+For **one** class, add `WHERE f.whr13num = <code>` and keep the `frac × weight × area` product. A `SEMI JOIN` to the conserved cells instead counts partly conserved cells as fully conserved.
 
-**Feature coarser than the overlay layer — only for a feature whose native resolution is 8 or 9** (it has no `h10` column). A res-10 asset that also carries `h8` is native res 10: use *Percent of A that is B*. Weights assets are published per resolution (`…-hex-weights-res9`, `…-hex-weights-res8`) and the coarser ones are already averaged over the fine cells inside each parent, so no rollup is needed. Weight each coarse cell by its **land** area — `land_area_km2`, published on the region's land-grid rollup at the same resolution (California: `ca30x30-ecoregion`, assets `ecoregion-hex-res9` and `ecoregion-hex-res8`) — since coastal and border cells are only partly land. Join the land grid and `LEFT JOIN` the weights asset to it.
+**Feature coarser than the overlay layer — only for a feature whose native resolution is 8 or 9** (it has no `h10` column). A res-10 asset that also carries `h8` is native res 10: use *Percent of A that is B*. Use the weights asset at the feature's resolution (`…-hex-weights-res9`, `…-hex-weights-res8`, already averaged over children) and weight each cell by `land_area_km2` from the land grid at that resolution (California: `ca30x30-ecoregion` assets `ecoregion-hex-res9`, `ecoregion-hex-res8`), joining the land grid and `LEFT JOIN`ing the weights to it.
 
 ```sql
 -- only for a feature whose native resolution is 8 (no h10 column)
@@ -363,9 +323,9 @@ JOIN read_parquet('<ecoregion hex-res8>') e USING (h8, h0)
 LEFT JOIN read_parquet('<conserved-areas hex-weights-res8>') p USING (h8, h0);
 ```
 
-The land grid has a row for every land cell in the region, so it is both the weight and the denominator — no `h3_cell_area()` call and no separate mask.
+The land grid is both the weight and the denominator; no `h3_cell_area()` and no separate mask.
 
-When no weights asset is published at the coarse resolution — or the finer layer carries **only presence**, no fraction column — roll the fine layer up yourself: a coarse parent's value is the **mean over its res-10 land children**: `AVG` over the land grid's children, with a child the fine layer lacks counting as 0. It is the same reduction whether the child value is a weight, a coverage fraction, or a 0/1 presence flag — presence at the finer resolution *is* the fraction, so average it. Reduce multiple units overlapping **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first; but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children** — that scores a whole parent as covered when a single child is, and the overstatement grows with the children per parent.
+When no weights asset exists at the coarse resolution, or the fine layer has **only presence**, a parent's value is the **mean over its res-10 land children**, a missing child counting as 0 — for a weight, a fraction or a 0/1 presence flag alike. Reduce several units on **one** fine cell with `MAX` (or `LEAST(SUM(w), 1)`) first, but never `MAX`/`MIN`/`EXISTS`/`DISTINCT` **across children**: that scores a parent as covered when one child is.
 
 Averaging a res-10 presence flag over the land children of a res-8 feature:
 
@@ -390,42 +350,18 @@ JOIN land l USING (h8, h0)
 LEFT JOIN present p USING (h10, h0);
 ```
 
-Presence promoted straight to the res-8 cell (`does any child match`) overstates badly — worse for sparser features. The mean over land children is the fraction; the `DISTINCT h8,h0` feature cells and the `AVG` over their children make the answer independent of the join resolution.
-
-Group on `h3_cell_to_parent(h10, 8)` when the fine layer carries no `h8` column. For a native res-9 feature, read `ecoregion-hex-res9` and the `…-hex-weights-res9` weights the same way. When the coarse feature is itself a `hex-fractions` layer, keep its `frac` in the product on both sides, as in the same-resolution case.
-
-**If you plan to mask this result against another hex dataset:** put the
-`SEMI JOIN` on the raw `read_parquet(...)` *before* `GROUP BY`, not in a
-CTE after it. Aggregation blocks DuckDB's dynamic partition pruning, so a
-post-aggregation mask forces every h0 partition of the value dataset to
-be scanned — turning a small masked query into a global one.
-
-```sql
--- Mask first: only matching h0 files scanned
-SELECT a.h8, MODE(a.lc_class) AS dominant
-FROM read_parquet('<raster_hex>', hive_partitioning = true) a
-SEMI JOIN mask m USING (h8, h0)
-WHERE a.lc_class IS NOT NULL
-GROUP BY a.h8;
-```
-
----
+Group on `h3_cell_to_parent(h10, 8)` when the fine layer has no `h8` column. For a native res-9 feature, use the res-9 assets the same way. When the coarse feature is itself a `hex-fractions` layer, keep its `frac` in the product on both sides.
 
 ### Problem 4 — Lines: per-segment columns and AOI boundaries
 <!-- prov: issue=#153,#155,#363,#367,#394 models=deepseek-v4-flash-0731,glm-5.2 added=2026-08-12 cell=line-length-not-hex-area,stream-order-class-boundary,streamorder-use-nhdplus-hr-not-base-nhd,line-length-clip-not-sum tier=core -->
 
-*(Applies whenever the feature you are measuring is line-derived — source geometry `LineString`/`MultiLineString`, columns like `length_miles`, `length_km`, `lengthkm` — **including** when you overlay it on an area layer that carries acres/area columns. The test is the feature's own geometry, not the overlay's. Skip only if the feature itself is polygon- or raster-derived.)*
+*(Applies whenever the feature you are measuring is line-derived — `LineString` geometry, columns like `length_miles`, `length_km`, `lengthkm` — even when the overlay layer has area columns. Skip only if the feature itself is polygon- or raster-derived.)*
 
-Per-segment values are **replicated on every row of any JOIN that matches a segment to multiple things**. Two unrelated mechanisms produce that replication:
-
-- **Hex tiling.** Each segment → 2–6 hex rows at h8.
-- **AOI matching.** Joining segments to AOI polygons (states, counties, fire perimeters) by *any* predicate — hex SEMI/INNER JOIN, `ST_Intersects` on GeoParquet — emits one row per (segment, AOI) the segment touches. A trail crossing 3 states appears in 3 rows.
-
-**Therefore `SUM(length_miles)` after such a JOIN over-counts.** Recipe by question type:
+A segment's values repeat on each of its hex rows (2–6 at h8) and on each AOI (state, county, fire perimeter) it touches, so `SUM(length_miles)` after such a join over-counts. Recipe by question type:
 
 - **Total per agency / class / surface** (no AOI): dedup by feature first. `SELECT admin_agency, SUM(length_miles) FROM (SELECT DISTINCT _cng_fid, admin_agency, length_miles FROM <line_hex>) GROUP BY admin_agency`.
 - **Presence / count** ("which trails cross this AOI"): hex SEMI JOIN + `COUNT(DISTINCT _cng_fid)`. No spatial functions.
-- **Mileage *inside* an AOI** (per-state, per-county, per-perimeter): `length_miles` is the **wrong column** — it's the segment's *full* length, not the AOI-clipped length. Default pattern: hex SEMI JOIN to a candidate `(trail _cng_fid, aoi _cng_fid)` list, then `ST_Intersection` on the GeoParquets joined by `_cng_fid` (the per-feature key, deterministic — avoid joining on names which can repeat across admin levels). **Never convert a geometry length to real units — take the clipped-to-whole ratio and scale the feature's own `length_miles`** (why: below the query).
+- **Mileage *inside* an AOI** (per-state, per-county, per-perimeter): `length_miles` is the segment's *full* length. Build a candidate `(trail _cng_fid, aoi _cng_fid)` list from the hex join, then `ST_Intersection` on the GeoParquets joined by `_cng_fid` (never by name). **Scale the feature's own `length_miles` by the clipped-to-whole length ratio; never convert a geometry length to real units.**
 
 ```sql
 WITH cand AS (
@@ -443,18 +379,14 @@ JOIN read_parquet('<aoi_geoparquet>') rg ON rg._cng_fid = c.aoi_fid
 GROUP BY rg.<aoi_name> ORDER BY miles DESC;
 ```
 
-**`ST_Length` returns degrees, not metres,** because these GeoParquets store lon/lat — so
-dividing by `1609.344` is off by ~5 orders of magnitude. The ratio above sidesteps units
-entirely: both lengths carry the same wrong unit, it cancels, and `length_miles` supplies the
-real scale. Same idea as the fractional-overlay recipe below, and it needs no CRS choice. Geometry
-functions here are for clipping lines to an AOI only; polygon areas and overlays stay on hex.
+`ST_Length` returns degrees on these lon/lat GeoParquets; in the ratio the unit cancels. Geometry
+functions are for clipping lines to an AOI only; polygon areas and overlays stay on hex.
 
-**Read each geometry column name off the schema** (`DESCRIBE`, or the STAC `table:columns`) —
-it is `geom` on the census layers, `geometry` on trails and seafloor-geomorphology, and
-`SHAPE` on PAD-US and the WWF ecoregions. There is no safe default, and the two sides of this
-join often differ.
+**Read each geometry column name off the schema**: `geom` on the census layers, `geometry` on
+trails and seafloor-geomorphology, `SHAPE` on PAD-US and the WWF ecoregions. The two sides of
+this join often differ.
 
-- **Share of a line network's length under a fractional per-cell overlay** ("what percent of streams are conserved", "what share of trail miles burned"): weight by the **line's own length**, never by cell area — the hex supplies only the per-cell fraction. Dedup the feature's `length_*` first (it is replicated on every cell it touches), take the mean overlay fraction across that feature's cells, then `SUM(length × fraction) / SUM(length)`:
+- **Share of a line network's length under a fractional per-cell overlay** ("what percent of streams are conserved", "what share of trail miles burned"): weight by the **line's own length**, never by cell area. Dedup each feature's `length_*`, take the mean overlay fraction over its cells, then `SUM(length × fraction) / SUM(length)`:
 
 ```sql
 WITH land AS (          -- res-8 land grid: the per-cell scope for the network
@@ -478,9 +410,7 @@ SELECT 100 * SUM(len * frac) / SUM(len) AS pct_conserved
 FROM per_feature;
 ```
 
-  Weighting by `h3_cell_area` or a `land_area_*` column answers a different question — the conserved share of the *cells* the lines touch — and on a one-row-per-(feature, cell) set it also silently weights each cell by how many features cross it.
-
----
+  Weighting by `h3_cell_area` or `land_area_*` instead gives the conserved share of the *cells* the lines touch, weighted by how many features cross each.
 
 ### Diagnostic: check rows-per-hex before writing queries
 <!-- prov: issue=#3 models=unrecorded added=2026-05-28 cell=none tier=extra -->
