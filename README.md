@@ -52,9 +52,8 @@ Examples:
 
 ### Using Claude Code (CLI)
 
-This repo's [.mcp.json](.mcp.json) reads the token from the `DUCKDB_MCP_TOKEN`
-environment variable. To add the server to your own projects, export that
-variable and run:
+Add the server once at user scope, so every project uses the same entry.
+Export your token as `DUCKDB_MCP_TOKEN` and run:
 
 ```bash
 claude mcp add --transport http --scope user duckdb-geo https://duckdb-mcp.nrp-nautilus.io/mcp \
