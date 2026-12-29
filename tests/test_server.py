@@ -1609,10 +1609,10 @@ class TestExportResults:
         assert (tmp_path / "app-store" / "exports" / name).read_text().splitlines()[0] == "id"
         assert not any((tmp_path / "work").iterdir())  # the work directory is removed
 
-        app = Starlette()
-        app.add_route("/exports/{owner}/{name}", server._get_export, methods=["GET"])
+        from starlette.middleware import Middleware
+        from starlette.middleware.base import BaseHTTPMiddleware
+        from starlette.routing import Route
 
-        @app.middleware("http")
         async def as_caller(request, call_next):
             reset = server.CALLER_TOKEN.set(request.headers.get("x-caller", ""))
             try:
@@ -1620,6 +1620,9 @@ class TestExportResults:
             finally:
                 server.CALLER_TOKEN.reset(reset)
 
+        app = Starlette(
+            routes=[Route("/exports/{owner}/{name}", server._get_export, methods=["GET"])],
+            middleware=[Middleware(BaseHTTPMiddleware, dispatch=as_caller)])
         client = TestClient(app)
         ok = client.get(f"/exports/app/{name}", headers={"x-caller": "app"})
         assert ok.status_code == 200 and ok.text.splitlines()[0] == "id"
