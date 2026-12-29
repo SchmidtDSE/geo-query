@@ -1586,6 +1586,75 @@ class TestExportResults:
         assert "private data" in server.export_results("SELECT 1")
         assert not seen
 
+    def _private_store(self, monkeypatch, tmp_path):
+        import json
+        monkeypatch.setenv("TILE_STORES", json.dumps({"app": {
+            "base": str(tmp_path / "app-store"), "url_base": "https://app.example.org"}}))
+        monkeypatch.setenv("EXPORT_WORK_ROOT", str(tmp_path / "work"))
+
+    def test_private_caller_exports_into_its_store(self, isolated_jobs, monkeypatch, tmp_path):
+        import json, server
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+        self._private_store(monkeypatch, tmp_path)
+        token = server.CALLER_TOKEN.set("app")
+        try:
+            out = server.export_results("SELECT i AS id FROM range(5) t(i)", "csv", title="Parcels")
+        finally:
+            server.CALLER_TOKEN.reset(token)
+        first, second = out.split("\n")
+        assert first.startswith("Saved 5 rows as CSV: https://app.example.org/exports/app/parcels-")
+        assert second == "Only people signed in to this app can open this link. It expires in 30 days."
+        name = first.rsplit("/", 1)[1]
+        assert (tmp_path / "app-store" / "exports" / name).read_text().splitlines()[0] == "id"
+        assert not any((tmp_path / "work").iterdir())  # the work directory is removed
+
+        app = Starlette()
+        app.add_route("/exports/{owner}/{name}", server._get_export, methods=["GET"])
+
+        @app.middleware("http")
+        async def as_caller(request, call_next):
+            reset = server.CALLER_TOKEN.set(request.headers.get("x-caller", ""))
+            try:
+                return await call_next(request)
+            finally:
+                server.CALLER_TOKEN.reset(reset)
+
+        client = TestClient(app)
+        ok = client.get(f"/exports/app/{name}", headers={"x-caller": "app"})
+        assert ok.status_code == 200 and ok.text.splitlines()[0] == "id"
+        assert "attachment" in ok.headers["content-disposition"]
+        assert client.get(f"/exports/app/{name}", headers={"x-caller": "other"}).status_code == 404
+        assert client.get(f"/exports/app/{name}").status_code == 404
+        assert client.get("/exports/app/..%2Fx-0123456789abcdef.csv",
+                          headers={"x-caller": "app"}).status_code == 404
+
+    def test_private_export_skips_download_terms(self, isolated_jobs, monkeypatch, tmp_path):
+        import server
+        self._private_store(monkeypatch, tmp_path)
+        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
+            "allowed": False, "dataset": "x", "terms": "terms do not allow downloads"})
+        token = server.CALLER_TOKEN.set("app")
+        try:
+            assert server.export_results("SELECT 1 AS a").startswith("Saved 1 rows as CSV")
+        finally:
+            server.CALLER_TOKEN.reset(token)
+
+    def test_private_caller_with_a_store_sees_the_tool(self, isolated_jobs, monkeypatch, tmp_path):
+        import anyio, server
+        from mcp.types import ListToolsRequest
+        self._private_store(monkeypatch, tmp_path)
+        handler = server.mcp._mcp_server.request_handlers[ListToolsRequest]
+        token = server.CALLER_TOKEN.set("app")
+        try:
+            result = anyio.run(handler, ListToolsRequest(method="tools/list"))
+            assert "export_results" in {t.name for t in result.root.tools}
+            monkeypatch.setenv("EXPORT_DISABLED_CALLERS", "app")
+            result = anyio.run(handler, ListToolsRequest(method="tools/list"))
+            assert "export_results" not in {t.name for t in result.root.tools}
+        finally:
+            server.CALLER_TOKEN.reset(token)
+
     def test_query_refuses_writes_only_when_set(self, isolated_jobs, monkeypatch):
         import server
         monkeypatch.setenv("QUERY_WRITES", "refuse")
