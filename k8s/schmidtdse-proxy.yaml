@@ -191,6 +191,7 @@ spec:
           # The hosted glen apps (SchmidtDSE/glen#541).
           - glen-maps
           - nature-policy
+          - nature-policy-private
           - naturetrace
           - padus
           - roadless-rule
