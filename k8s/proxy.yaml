@@ -48,6 +48,15 @@ data:
     resolvers kube
       parse-resolv-conf
       hold valid 5s
+      # Keep last-known servers through slow cluster DNS. With only `hold valid`,
+      # HAProxy's 1s default for `hold timeout` dropped every server on one slow
+      # answer and the proxy returned 503 for minutes (bench, 2026-12-29).
+      resolve_retries 3
+      timeout resolve 1s
+      timeout retry 2s
+      hold timeout 300s
+      hold refused 300s
+      hold other 300s
       accepted_payload_size 8192
 
     frontend mcp
