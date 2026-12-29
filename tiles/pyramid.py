@@ -623,10 +623,12 @@ def read_lock(con: duckdb.DuckDBPyConnection, output_uri: str):
     return _read_json_marker(con, f"{output_uri}lock.json")
 
 
-def lock_is_stale(lock: dict | None, now: float | None = None) -> bool:
+def lock_is_stale(lock: dict | None, now: float | None = None,
+                  max_age: float | None = None) -> bool:
     """A missing lock is 'stale' (treated the same as absent). A lock whose last
-    heartbeat is older than _LOCK_STALE_SECONDS is considered abandoned. Falls
-    back to started_at for pre-heartbeat locks written by older pods."""
+    heartbeat is older than `max_age` (default _LOCK_STALE_SECONDS) is considered
+    abandoned. Falls back to started_at for pre-heartbeat locks written by older
+    pods."""
     if lock is None:
         return True
     beat = lock.get("heartbeat_at", lock.get("started_at"))
@@ -634,7 +636,7 @@ def lock_is_stale(lock: dict | None, now: float | None = None) -> bool:
         return True
     if now is None:
         now = time.time()
-    return (now - beat) > _LOCK_STALE_SECONDS
+    return (now - beat) > (_LOCK_STALE_SECONDS if max_age is None else max_age)
 
 
 def write_failed(con: duckdb.DuckDBPyConnection, output_uri: str, error: str) -> None:

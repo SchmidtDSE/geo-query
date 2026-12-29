@@ -1514,6 +1514,63 @@ class TestMarkerReadsUncached:
         assert calls
 
 
+class TestHexStatusRobustness:
+    """A slow or flaky tile store must not turn a live build into "unknown",
+    nor hold a status poll long past its wait_seconds (bench, 2026-12-29)."""
+
+    def test_heartbeat_logs_failures_and_retries_soon(self, isolated_jobs, monkeypatch, capsys):
+        import time, server
+        from tiles.pyramid import tile_paths_for_hash
+        monkeypatch.setattr(server, "_LOCK_HEARTBEAT_SECONDS", 0.5)
+        monkeypatch.setattr(server, "_LOCK_HEARTBEAT_RETRY_SECONDS", 0.02)
+        calls = []
+        def flaky(con, uri, pod_id, started_at=None):
+            calls.append(time.time())
+            if len(calls) <= 2:
+                raise RuntimeError("HTTP 503 from tile store")
+        monkeypatch.setattr(server, "write_lock", flaky)
+        stop = server._start_lock_heartbeat(tile_paths_for_hash("2" * 16)["output_uri"])
+        time.sleep(0.75)
+        stop()
+        # first beat at 0.5s, then two quick retries instead of two more 0.5s waits
+        assert len(calls) >= 3
+        assert calls[2] - calls[0] < 0.4
+        err = capsys.readouterr().err
+        assert "lock heartbeat failed (1 in a row)" in err
+        assert "HTTP 503 from tile store" in err
+        assert "lock heartbeat recovered after 2 failures" in err
+
+    def test_lock_past_stale_but_within_grace_reads_running(self, isolated_jobs, monkeypatch):
+        import server, tiles.pyramid as pyramid
+        from tiles.pyramid import tile_paths_for_hash, write_lock
+        from tiles.db import build_tile_connection
+        h = "3333333333333333"
+        write_lock(build_tile_connection(threads=1), tile_paths_for_hash(h)["output_uri"],
+                   pod_id="other")
+        monkeypatch.setattr(pyramid, "_LOCK_STALE_SECONDS", -1)  # stale for takeover
+        monkeypatch.setattr(server, "_STATUS_LOCK_GRACE_SECONDS", 300)
+        assert server.get_hex_tile_status(hash=h)["status"] == "running"
+        monkeypatch.setattr(server, "_STATUS_LOCK_GRACE_SECONDS", -1)
+        assert server.get_hex_tile_status(hash=h)["status"] == "unknown"
+
+    def test_served_poll_returns_running_when_a_check_hangs(self, isolated_jobs, monkeypatch):
+        import time, anyio, server
+        monkeypatch.setattr(server, "_STATUS_CHECK_GRACE_SECONDS", 0.2)
+        def hung(*a, **k):
+            time.sleep(3)
+            return ("done", {})
+        monkeypatch.setattr(server, "_status_check_once", hung)
+        async def poll():
+            t0 = time.time()
+            r = await server._get_hex_tile_status_tool("4" * 16, 0)
+            return r, time.time() - t0  # timed here: shutdown may join the hung thread
+        result, took = anyio.run(poll)
+        assert took < 2
+        assert result["status"] == "running"
+        assert result["hash"] == "4" * 16
+        assert "tile_url_template" in result
+
+
 class TestGetHexTileStatus:
     def test_unknown_for_unrecognised_hash(self, isolated_jobs):
         import server
