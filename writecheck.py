@@ -41,16 +41,31 @@ QUERY_WRITE_REFUSAL = (
     "file, call export_results with the SELECT; it returns a download link.")
 
 
-def write_statement_error(sql: str) -> str | None:
-    """QUERY_WRITE_REFUSAL when writes are refused and `sql` writes, else None.
-    SQL that does not parse is left to DuckDB, which reports the error."""
-    if not query_writes_refused():
-        return None
+PRIVATE_WRITE_REFUSAL = (
+    "SQL Error: `query` does not write files for apps with private data. Show the "
+    "results in the chat, or point the user to the app's download buttons if it has them.")
+
+
+def writes(sql: str) -> bool:
+    """True when `sql` has a statement that writes files. SQL that does not
+    parse is left to DuckDB, which reports the error."""
     try:
         types = statement_types(sql)
     except duckdb.Error:
+        return False
+    return any(t in WRITE_TYPES for t in types)
+
+
+def write_statement_error(sql: str, private_caller=lambda: False) -> str | None:
+    """A refusal when `sql` writes and writes are refused, else None. Writes
+    are refused for every caller with QUERY_WRITES=refuse, and always for a
+    caller with private data: `private_caller` is called only for SQL that
+    writes, so ordinary queries never pay for the lookup."""
+    if not writes(sql):
         return None
-    return QUERY_WRITE_REFUSAL if any(t in WRITE_TYPES for t in types) else None
+    if private_caller():
+        return PRIVATE_WRITE_REFUSAL
+    return QUERY_WRITE_REFUSAL if query_writes_refused() else None
 
 
 def single_select_error(sql: str, tool: str) -> str | None:

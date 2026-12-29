@@ -371,8 +371,11 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
         return refusal
     # With QUERY_WRITES=refuse, files are written only by export_results (#388),
     # which passes allow_writes for the COPY it builds itself.
+    # A caller with private data never writes from `query`: a file in a public
+    # bucket would reach people outside the app.
     if not allow_writes:
-        refusal = writecheck.write_statement_error(sql_query)
+        refusal = writecheck.write_statement_error(
+            sql_query, private_caller=lambda: _caller_has_private_data(CALLER_TOKEN.get()))
         if refusal:
             return refusal
     # A granted private source whose key files cannot be read is refused by
@@ -586,6 +589,17 @@ def _export_slug(title: str) -> str:
     return slug or "export"
 
 
+def _caller_has_private_data(caller: str) -> bool:
+    """True for a caller granted private sources or given a private tile
+    store, or whose store cannot be resolved."""
+    try:
+        if store_for_caller(caller).private:
+            return True
+    except TileStoreError:
+        return True
+    return bool(granted_credentials(caller))
+
+
 def export_results(sql: str, format: str = "csv", title: str = "", stop: threading.Event = None) -> str:
     """Save the result of a SELECT as a file the user can download, and return its link.
 
@@ -605,11 +619,7 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     if _exports_disabled_for(caller):
         return ("SQL Error: exports are turned off for this app. Show the results in the chat, "
                 "or point the user to the app's download buttons if it has them.")
-    try:
-        private = store_for_caller(caller).private
-    except TileStoreError:
-        private = True
-    if private or granted_credentials(caller):
+    if _caller_has_private_data(caller):
         return ("SQL Error: exports are not available yet for apps with private data. "
                 "Show the results in the chat, or point the user to the app's download "
                 "buttons if it has them.")
