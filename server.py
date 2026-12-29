@@ -613,6 +613,13 @@ _BUILD_THREADS = int(os.environ.get("TILE_BUILD_THREADS", "48"))
 # (possibly slow, thread-capped) build never looks stale; when the pod stops,
 # the lock ages out within _LOCK_STALE_SECONDS. Must stay well under it.
 _LOCK_HEARTBEAT_SECONDS = float(os.environ.get("TILE_LOCK_HEARTBEAT_SECONDS", "30"))
+_LOCK_HEARTBEAT_RETRY_SECONDS = float(os.environ.get("TILE_LOCK_HEARTBEAT_RETRY_SECONDS", "5"))
+# A status poll on a pod that does not own the build reads lock.json. It keeps
+# answering "running" until the last heartbeat is this old, longer than the
+# _LOCK_STALE_SECONDS after which register_hex_tiles takes a build over, so a
+# few failed heartbeats do not read as "unknown" and send the model to
+# re-submit a live build. A dead build still turns "unknown" within this.
+_STATUS_LOCK_GRACE_SECONDS = float(os.environ.get("TILE_STATUS_LOCK_GRACE_SECONDS", "300"))
 _build_executor = concurrent.futures.ThreadPoolExecutor(
     max_workers=_BUILD_MAX_CONCURRENCY,
     thread_name_prefix="tile-build",
@@ -634,18 +641,33 @@ def _start_lock_heartbeat(output_uri: str, store=None):
     Returns a stop() callable; call it when the build ends (the pod dying just
     stops the heartbeat, letting the lock age out within _LOCK_STALE_SECONDS)."""
     stop = threading.Event()
+    store = store or public_store()
     # Writes the tile bucket, so it is a writer connection (no caller SQL).
-    hb_con = store_writer_connection(store or public_store(), threads=1)
+    hb_con = store_writer_connection(store, threads=1)
     existing = read_lock(hb_con, output_uri)
     started_at = (existing or {}).get("started_at")
 
     def _beat():
+        # A failed write is retried after _LOCK_HEARTBEAT_RETRY_SECONDS, not a
+        # full interval, so a few S3 errors in a row do not let the lock go
+        # stale under a live build. Each failure is logged: on bench, swallowed
+        # failures made other pods answer "unknown" mid-build with no trace.
+        failures = 0
         try:
-            while not stop.wait(_LOCK_HEARTBEAT_SECONDS):
+            while not stop.wait(_LOCK_HEARTBEAT_RETRY_SECONDS if failures
+                                else _LOCK_HEARTBEAT_SECONDS):
                 try:
                     write_lock(hb_con, output_uri, pod_id=_POD_ID, started_at=started_at)
-                except Exception:
-                    pass  # transient S3 blip; next beat retries
+                except Exception as exc:
+                    failures += 1
+                    print(f"[tile-build] lock heartbeat failed ({failures} in a row) "
+                          f"{output_uri}: {redact_credentials(str(exc), store.credentials())}",
+                          file=sys.stderr)
+                    continue
+                if failures:
+                    print(f"[tile-build] lock heartbeat recovered after {failures} "
+                          f"failures {output_uri}", file=sys.stderr)
+                    failures = 0
         finally:
             hb_con.close()
 
@@ -934,6 +956,9 @@ _advertise_sql_only("register_hex_tiles")
 
 
 _STATUS_POLL_MAX_WAIT_SECONDS = 60
+# How far past its deadline one status check may run before the served poll
+# answers "running" without it.
+_STATUS_CHECK_GRACE_SECONDS = float(os.environ.get("TILE_STATUS_CHECK_GRACE_SECONDS", "10"))
 
 
 def _apply_render_opts(result: dict, color_scale: str, layer_style: str) -> dict:
@@ -1018,8 +1043,13 @@ def _status_check_once(hash: str, con=None, store=None):
     if job is None:
         # No local job — another pod may own this build. Consult lock.json.
         lock = read_lock(con, paths["output_uri"])
-        if lock is None or lock_is_stale(lock):
+        if lock_is_stale(lock, max_age=_STATUS_LOCK_GRACE_SECONDS):
             return ("unknown", {**base, "status": "unknown"})
+        if lock_is_stale(lock):
+            print(f"[tile-status] hash={hash} lock heartbeat "
+                  f"{time.time() - lock.get('heartbeat_at', lock['started_at']):.0f}s old "
+                  f"(pod {lock.get('pod_id', '?')}); still reporting running",
+                  file=sys.stderr)
         return ("running", {
             **base, "status": "running",
             "elapsed_seconds": round(time.time() - lock["started_at"], 1),
@@ -1085,10 +1115,30 @@ async def _get_hex_tile_status_tool(
     except TileStoreError as e:
         return {"hash": hash, "status": "failed", "error": str(e)}
     con = store_marker_connection(store).cursor()  # markers change between polls; read uncached
-    deadline = time.time() + wait_seconds
+    t0 = time.time()
+    deadline = t0 + wait_seconds
+    checks = 0
     while True:
-        kind, payload = await anyio.to_thread.run_sync(_status_check_once, hash, con, store)
+        # One check is several tile-store reads. On a slow store a single check
+        # ran minutes past the deadline (a wait_seconds=30 poll took 364s on
+        # bench), so each check gets only the time left plus a short grace. A
+        # check is abandoned only past the deadline, and the poll then returns,
+        # so nothing else uses its cursor while it finishes in its thread.
+        payload = None
+        with anyio.move_on_after(max(0.0, deadline - time.time()) + _STATUS_CHECK_GRACE_SECONDS):
+            kind, payload = await anyio.to_thread.run_sync(
+                _status_check_once, hash, con, store, abandon_on_cancel=True)
+        checks += 1
+        if payload is None:
+            # The same shape as any "running" answer: the model polls again.
+            kind = "running"
+            payload = {"hash": hash, "status": "running",
+                       "tile_url_template": tile_paths_for_hash(hash, store)["tile_url_template"]}
+            print(f"[tile-status] hash={hash} check timed out after "
+                  f"{time.time() - t0:.1f}s; answering running", file=sys.stderr)
         if kind != "running" or time.time() >= deadline:
+            print(f"[tile-status] hash={hash} status={kind} wait={wait_seconds}s "
+                  f"took={time.time() - t0:.1f}s checks={checks}", file=sys.stderr)
             return _apply_render_opts(payload, color_scale, layer_style)
         await anyio.sleep(min(2.0, max(0.1, deadline - time.time())))
 
