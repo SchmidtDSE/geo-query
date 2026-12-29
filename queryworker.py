@@ -41,6 +41,7 @@ from contextlib import contextmanager
 
 import duckdb
 
+import exports
 import uploads
 
 from dbconfig import (
@@ -187,7 +188,7 @@ def prepare_connection(setup_sql: str, extra_extensions=()) -> duckdb.DuckDBPyCo
 
 def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None,
                       s3_scope: str = None, s3_region: str = None, s3_url_style: str = None,
-                      grantee: str = "") -> None:
+                      grantee: str = "", write_dir: str = "") -> None:
     """Add the request's S3 secrets, then lock the connection down.
 
     `grantee` is the name of the token that authorised the request. Registry
@@ -257,22 +258,25 @@ def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoi
             conn.sql(stmt)
         except Exception as e:
             print(f"⚠️ Upload read secret skipped: {type(e).__name__}", file=sys.stderr)
-    # Last: no local file access for caller SQL (NRP incident 2026-11-06).
-    lock_down(conn)
+    # Last: no local file access for caller SQL (NRP incident 2026-11-06),
+    # apart from one private export's own work directory (#388), admitted only
+    # when it is a directory directly under the export work root.
+    write_dir = exports.admitted_work_dir(write_dir)
+    lock_down(conn, extra_dirs=(write_dir,) if write_dir else ())
 
 
 @contextmanager
 def isolated_db(setup_sql: str, extra_extensions=(),
                 s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None,
                 s3_scope: str = None, s3_region: str = None, s3_url_style: str = None,
-                grantee: str = ""):
+                grantee: str = "", write_dir: str = ""):
     """A fresh, locked-down connection for one query, closed afterwards."""
     check_credential_pair(s3_key, s3_secret)
     conn = prepare_connection(setup_sql, extra_extensions)
     try:
         finish_connection(conn, s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
                           s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style,
-                          grantee=grantee)
+                          grantee=grantee, write_dir=write_dir)
         yield conn
     finally:
         conn.close()
@@ -418,7 +422,7 @@ def _worker_main() -> None:
                *uploads.read_credentials())
     try:
         check_credential_pair(s3.get("s3_key"), s3.get("s3_secret"))
-        finish_connection(conn, grantee=grantee, **s3)
+        finish_connection(conn, grantee=grantee, write_dir=req.get("write_dir") or "", **s3)
         text = render_result(conn.sql(req["sql"]), secrets)
     except Exception as e:
         text = error_text(e, secrets)
@@ -574,7 +578,8 @@ class WarmWorker:
             return [w.proc.pid for w in self._running]
 
     def run(self, sql: str, s3: dict | None = None, time_limit: float | None = None,
-            stop: threading.Event | None = None, caller: str = "", grantee: str = "") -> str:
+            stop: threading.Event | None = None, caller: str = "", grantee: str = "",
+            write_dir: str = "") -> str:
         """Run one query in a worker and return the text for the model.
 
         `caller` is the log label; `grantee` is the token name whose granted
@@ -583,7 +588,7 @@ class WarmWorker:
         with self._lock:
             self._running.add(w)
         req = json.dumps({"sql": sql, "s3": {k: v for k, v in (s3 or {}).items() if v},
-                          "grantee": grantee}) + "\n"
+                          "grantee": grantee, "write_dir": write_dir}) + "\n"
         try:
             w.proc.stdin.write(req.encode())
             w.proc.stdin.flush()

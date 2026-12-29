@@ -17,7 +17,7 @@ from mcp.types import CallToolResult, TextContent
 from rebinding import transport_security_from_env, describe as _describe_transport_security
 from mcp.shared.session import BaseSession
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 # Workaround for https://github.com/SchmidtDSE/geo-query/issues/5
 # send_notification crashes with ClosedResourceError when the client disconnects
@@ -288,6 +288,7 @@ import querycache
 import uploads
 import writecheck
 import dataterms
+import exports
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
 from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
@@ -313,12 +314,12 @@ if _TEMP_CAP:
 
 
 @contextmanager
-def get_isolated_db(s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, grantee: str = ""):
+def get_isolated_db(s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, grantee: str = "", write_dir: str = ""):
     """A fresh, locked-down connection for one in-process query (queryworker.py
     holds the setup, shared with the worker processes of #551)."""
     with isolated_db(SETUP_SQL, EXTRA_EXTENSIONS, s3_key=s3_key, s3_secret=s3_secret,
                      s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region,
-                     s3_url_style=s3_url_style, grantee=grantee) as conn:
+                     s3_url_style=s3_url_style, grantee=grantee, write_dir=write_dir) as conn:
         yield conn
 
 # -------------------------------------------------------------------------
@@ -356,7 +357,7 @@ def geotiff_read_error(sql: str) -> str | None:
 
 
 
-def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, stop: threading.Event = None, allow_writes: bool = False) -> str:
+def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, stop: threading.Event = None, allow_writes: bool = False, write_dir: str = "") -> str:
     """Placeholder (overwritten below)."""
     print(f"🔍 Executing [{CALLER.get()}]: {sql_query}", file=sys.stderr)
     # Published https paths from any STAC client run as-is (#528).
@@ -392,13 +393,13 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
             {"s3_key": s3_key, "s3_secret": s3_secret, "s3_endpoint": s3_endpoint,
              "s3_scope": s3_scope, "s3_region": s3_region, "s3_url_style": s3_url_style},
             time_limit=query_time_limit(), stop=stop, caller=CALLER.get(),
-            grantee=CALLER_TOKEN.get())
+            grantee=CALLER_TOKEN.get(), write_dir=write_dir)
     # No worker: this module was imported (tests, tools) rather than run as the
     # server, which always starts one. Run the same code in-process, unlimited.
     secrets = (s3_key, s3_secret, *granted_credentials(CALLER_TOKEN.get()),
                *uploads.read_credentials())
     try:
-        with get_isolated_db(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style, grantee=CALLER_TOKEN.get()) as db:
+        with get_isolated_db(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint, s3_scope=s3_scope, s3_region=s3_region, s3_url_style=s3_url_style, grantee=CALLER_TOKEN.get(), write_dir=write_dir) as db:
             return render_result(db.sql(sql_query), secrets)
     except Exception as e:
         return error_text(e, secrets)
@@ -558,8 +559,8 @@ _advertise_sql_only("query")
 # Public exports go to public-output on NRP Ceph, written anonymously like any
 # public write, under a name the server chooses: a slug of the model's title and
 # a random part, so links cannot be guessed. The bucket expires objects after
-# 30 days. Exports for callers with private sources or a private store are
-# refused until they get their own store and route (the second half of #388).
+# 30 days. Callers with private sources or a private store export into that
+# store instead, served only to their own token (exports.py).
 _EXPORT_FORMATS = {
     "csv": ("csv", "FORMAT CSV, HEADER"),
     "parquet": ("parquet", "FORMAT PARQUET"),
@@ -618,12 +619,13 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     """
     caller = CALLER_TOKEN.get()
     if _exports_disabled_for(caller):
-        return ("SQL Error: exports are turned off for this app. Show the results in the chat, "
+        return "SQL Error: exports are turned off for this app. Show the results in the chat."
+    private = _caller_has_private_data(caller)
+    store = exports.store_for(caller) if private else None
+    if private and store is None:
+        return ("SQL Error: exports are not available for this app: it reads private data, "
+                "and no private store is configured for it. Show the results in the chat, "
                 "or point the user to the app's download buttons if it has them.")
-    if _caller_has_private_data(caller):
-        return ("SQL Error: exports are not available yet for apps with private data. "
-                "Show the results in the chat, or point the user to the app's download "
-                "buttons if it has them.")
     fmt = (format or "csv").strip().lower()
     if fmt not in _EXPORT_FORMATS:
         return f"SQL Error: format must be one of {', '.join(_EXPORT_FORMATS)}."
@@ -631,22 +633,82 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     refusal = writecheck.single_select_error(sql, "export_results")
     if refusal:
         return refusal
+    ext, options = _EXPORT_FORMATS[fmt]
+    name = f"{_export_slug(title)}-{_secrets.token_hex(8)}.{ext}"
+    if private:
+        # No terms check: only people signed in to the app can open the link,
+        # and they can already see the rows (#388).
+        return _export_private(sql, store, caller, name, fmt, options, stop)
     # Rows of a dataset whose terms forbid downloads are not exported;
     # summaries of it are (#388).
     terms = dataterms.check(sql)
     if not terms["allowed"]:
         return f"SQL Error: {terms['terms']}"
-    ext, options = _EXPORT_FORMATS[fmt]
-    name = f"{_export_slug(title)}-{_secrets.token_hex(8)}.{ext}"
     copy_sql = f"COPY (\n{sql}\n) TO '{_export_base()}/{name}' ({options})"
     result = query(copy_sql, stop=stop, allow_writes=True)
     if result.startswith("SQL Error") or result.startswith(TIME_LIMIT_MESSAGE[:40]):
         return result
-    rows = re.search(r"(\d+)", result.split("\n", 2)[-1])
-    count = f"{int(rows.group(1)):,} rows" if rows else "the result"
+    count = _export_count(result)
     print(f"📦 Export [{CALLER.get()}] {fmt} {count} {name}", file=sys.stderr)
     return (f"Saved {count} as {fmt.upper()}: {_export_public_url()}/{name}\n"
             f"Give the user this link. It expires in 30 days.")
+
+
+def _export_count(result: str) -> str:
+    rows = re.search(r"(\d+)", result.split("\n", 2)[-1])
+    return f"{int(rows.group(1)):,} rows" if rows else "the result"
+
+
+def _export_private(sql, store, caller, name, fmt, options, stop) -> str:
+    """The SELECT as Parquet in a local work directory (query worker, caller's
+    grants, no store key), then converted into the caller's store by a
+    connection that holds only the store key (exports.py)."""
+    workdir = exports.work_dir()
+    try:
+        local = os.path.join(workdir, "data.parquet")
+        result = query(f"COPY (\n{sql}\n) TO '{local}' (FORMAT PARQUET)",
+                       stop=stop, allow_writes=True, write_dir=workdir)
+        if result.startswith("SQL Error") or result.startswith(TIME_LIMIT_MESSAGE[:40]):
+            return result
+        if not os.path.exists(local):
+            return "SQL Error: the export produced no file."
+        cap = exports.max_bytes()
+        if os.path.getsize(local) > cap:
+            return (f"SQL Error: the result is larger than this server's export limit "
+                    f"({cap:,} bytes). Narrow the SELECT, or export a summary.")
+        try:
+            size = exports.write_object(store, local, name, options)
+        except Exception as e:
+            print(f"⚠️ Private export write failed [{CALLER.get()}]: {type(e).__name__}",
+                  file=sys.stderr)
+            return "SQL Error: the export could not be saved. Try again later."
+        if size > cap:
+            return (f"SQL Error: the file is larger than this server's export limit "
+                    f"({cap:,} bytes). Narrow the SELECT, or export a summary.")
+    finally:
+        exports.remove_work_dir(workdir)
+    count = _export_count(result)
+    print(f"📦 Private export [{CALLER.get()}] {fmt} {count} {name}", file=sys.stderr)
+    return (f"Saved {count} as {fmt.upper()}: {exports.link(store, caller, name)}\n"
+            f"Only people signed in to this app can open this link. It expires in 30 days.")
+
+
+async def _get_export(request):
+    """GET /exports/<app>/<name>: a private export, to that app's token only.
+    Anyone else gets 404, as for private tiles."""
+    owner = request.path_params["owner"]
+    name = request.path_params["name"]
+    if owner != CALLER_TOKEN.get() or not exports.NAME.fullmatch(name):
+        return Response(status_code=404)
+    store = exports.store_for(owner)
+    if store is None:
+        return Response(status_code=404)
+    body = await anyio.to_thread.run_sync(exports.read_object, store, name)
+    if body is None:
+        return Response(status_code=404)
+    return Response(body, media_type=exports.MEDIA_TYPES[name.rsplit(".", 1)[1]],
+                    headers={"Content-Disposition": f'attachment; filename="{name}"',
+                             "Cache-Control": "private, no-store"})
 
 
 async def _export_results_tool(sql: str, format: str = "csv", title: str = "") -> str:
@@ -669,8 +731,10 @@ mcp.tool(name="export_results", description=export_results.__doc__,
 def _export_tool_hidden_for(caller: str) -> bool:
     """export_results is left out of a caller's tool list where it can only
     refuse: exports turned off for that caller (an app that wants no download
-    option, such as wyoming), or private data, until private exports exist."""
-    return _exports_disabled_for(caller) or _caller_has_private_data(caller)
+    option, such as wyoming), or private data with no private store."""
+    if _exports_disabled_for(caller):
+        return True
+    return _caller_has_private_data(caller) and exports.store_for(caller) is None
 
 
 # tools/list per caller (#388). The auth middleware has set the caller before
@@ -1476,6 +1540,7 @@ if __name__ == "__main__":
     app.add_route("/version", _version, methods=["GET"])
     app.add_route("/uploads", _put_upload, methods=["PUT"])
     app.add_route("/exports/check", _post_export_check, methods=["POST"])
+    app.add_route("/exports/{owner}/{name}", _get_export, methods=["GET"])
 
     _tokens = _auth_tokens()
     if os.environ.get("MCP_AUTH_TOKENS_DIR", "").strip() and not _MCP_AUTH_TOKENS:

@@ -104,6 +104,11 @@ spec:
         # Secret: a caller with granted sources builds tiles only into its own
         # store, and is refused without one. Served at /tiles/hex-<caller>/ to
         # that caller's token only. Optional, like the sources above.
+        # wyoming wants no export option at all: export_results is left out of
+        # its tool list and refuses it (#388). Other private apps export into
+        # their own store, served only to their token.
+        - name: EXPORT_DISABLED_CALLERS
+          value: "wyoming"
         - name: TILE_STORES
           valueFrom:
             secretKeyRef:
