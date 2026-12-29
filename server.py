@@ -665,6 +665,28 @@ _export_results_tool.__name__ = "export_results"
 mcp.tool(name="export_results", description=export_results.__doc__,
          structured_output=False)(_export_results_tool)
 
+
+def _export_tool_hidden_for(caller: str) -> bool:
+    """export_results is left out of a caller's tool list where it can only
+    refuse: exports turned off for that caller (an app that wants no download
+    option, such as wyoming), or private data, until private exports exist."""
+    return _exports_disabled_for(caller) or _caller_has_private_data(caller)
+
+
+# tools/list per caller (#388). The auth middleware has set the caller before
+# this runs. The refusal in export_results stays as the backstop.
+_fastmcp_list_tools = mcp.list_tools
+
+
+async def _list_tools_for_caller():
+    tools = await _fastmcp_list_tools()
+    if _export_tool_hidden_for(CALLER_TOKEN.get()):
+        tools = [t for t in tools if t.name != "export_results"]
+    return tools
+
+
+mcp._mcp_server.list_tools()(_list_tools_for_caller)
+
 # -------------------------------------------------------------------------
 # 8b. TILE ENDPOINT — dynamic MVT for H3 hex visualization (see issue #4)
 # -------------------------------------------------------------------------
