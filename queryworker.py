@@ -334,37 +334,34 @@ def render_result(result, secrets=()) -> str:
     # It also restores the NULL-vs-NaN distinction — both printed `nan` before,
     # while `query-optimization.md` §7 tells models to filter the NaN sentinel.
     # A NULL is now blank and a real NaN still says `nan`.
-    WIDE_INTS = ("BIGINT", "UBIGINT", "HUGEINT", "UHUGEINT")  # > 2^53
-    rendered = []
-    no_numparse = []  # column indices tabulate must not re-parse (#410)
-    for i, (c, t) in enumerate(zip(result.columns, result.dtypes)):
+    #
+    # Every column is now rendered to text in DuckDB, and the table is written
+    # without padding: tabulate padded each line of a column to its widest cell,
+    # so one wide cell (a JSON blob, a long name) tripled the response.
+    proj = []
+    for c, t in zip(result.columns, result.dtypes):
         tu, q = str(t).upper(), f'"{c}"'
         if tu == "DATE":
             expr = f"strftime({q}, '%Y-%m-%d')"
         elif tu.startswith("TIMESTAMP"):
             expr = f"strftime({q}, '%Y-%m-%d %H:%M:%S')"
-        elif tu in WIDE_INTS:
-            expr = f"CAST({q} AS VARCHAR)"
         elif tu in ("DOUBLE", "FLOAT"):
             expr = f"printf('%.10g', {q})"
-            no_numparse.append(i)
-        elif tu.startswith("DECIMAL"):
-            expr = f"CAST({q} AS VARCHAR)"
-            no_numparse.append(i)
         else:
-            rendered.append(None)
-            continue
-        rendered.append(f"COALESCE({expr}, '') AS {q}")
-    if any(rendered):
-        proj = [expr or f'"{c}"' for expr, c in zip(rendered, result.columns)]
+            expr = f"CAST({q} AS VARCHAR)"
+        proj.append(f"COALESCE({expr}, '') AS {q}")
+    if proj:
         result = result.select(", ".join(proj))
 
     # Fetch one extra row to detect truncation without a second COUNT scan.
-    df = result.limit(51).df()
-    if df.empty:
+    rows = result.limit(51).fetchall()
+    if not rows:
         return "No results found."
-    truncated = len(df) > 50
-    md = df.head(50).to_markdown(index=False, disable_numparse=no_numparse)
+    truncated = len(rows) > 50
+    lines = ["| " + " | ".join(result.columns) + " |",
+             "|" + "|".join("---" for _ in result.columns) + "|"]
+    lines += ["| " + " | ".join(row) + " |" for row in rows[:50]]
+    md = "\n".join(lines)
     if truncated:
         md += (
             "\n\n⚠️ Showing the first 50 rows only — this is a preview, not the"
