@@ -56,3 +56,17 @@ def test_writes_refused_when_set(monkeypatch, sql):
 def test_reads_pass_when_writes_refused(monkeypatch, sql):
     monkeypatch.setenv("QUERY_WRITES", "refuse")
     assert writecheck.write_statement_error(sql) is None
+
+
+def test_private_caller_refused_whatever_query_writes_says(monkeypatch):
+    monkeypatch.delenv("QUERY_WRITES", raising=False)
+    err = writecheck.write_statement_error(
+        "COPY (SELECT 1) TO 's3://public-output/x.csv'", private_caller=lambda: True)
+    assert err == writecheck.PRIVATE_WRITE_REFUSAL
+
+
+def test_private_lookup_only_for_sql_that_writes():
+    def boom():
+        raise AssertionError("looked up for a read")
+    assert writecheck.write_statement_error("SELECT 1", private_caller=boom) is None
+    assert writecheck.write_statement_error("not sql (", private_caller=boom) is None

@@ -375,6 +375,7 @@ The file is parsed on a connection that holds no key and can read only the uploa
 - `EXPORTS=off` turns the tool off for every caller; `EXPORT_DISABLED_CALLERS` (comma-separated token names) turns it off for some. glen apps can also hide the tool with the MCP plugin's `exclude`.
 - Callers with granted private sources or a private tile store are refused for now. Their exports will go to their own store and be served behind their token, like their tiles.
 - `QUERY_WRITES=refuse` makes `query` refuse `COPY`, `EXPORT` and `ATTACH` (checked with DuckDB's parser), so `export_results` is the only way a model writes a file. Default `allow`: models in benchmark runs still write scratch files to `public-output`.
+- A caller with granted private sources or a private tile store is always refused those statements in `query`, whatever `QUERY_WRITES` says: a file in a public bucket would reach people outside the app.
 - `register_hex_tiles` and `export_results` accept exactly one SELECT in `sql`, since they place it inside their own statements.
 
 ### Repeated queries

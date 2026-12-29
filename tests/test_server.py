@@ -1592,6 +1592,14 @@ class TestExportResults:
         out = server.query("COPY (SELECT 1) TO 's3://public-output/x.csv'")
         assert out == server.writecheck.QUERY_WRITE_REFUSAL
 
+    def test_query_never_writes_for_callers_with_private_data(self, isolated_jobs, monkeypatch):
+        import server
+        monkeypatch.delenv("QUERY_WRITES", raising=False)
+        monkeypatch.setattr(server, "granted_credentials", lambda caller: ("k",))
+        out = server.query("COPY (SELECT 1) TO 's3://public-output/x.csv'")
+        assert out == server.writecheck.PRIVATE_WRITE_REFUSAL
+        assert "42" in server.query("SELECT 42 AS answer")
+
     def test_register_refuses_a_second_statement(self, isolated_jobs):
         import server
         r = server.register_hex_tiles(
