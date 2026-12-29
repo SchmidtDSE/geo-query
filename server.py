@@ -589,8 +589,9 @@ def _export_slug(title: str) -> str:
 def export_results(sql: str, format: str = "csv", title: str = "", stop: threading.Event = None) -> str:
     """Save the result of a SELECT as a file the user can download, and return its link.
 
-    Use it when the user asks for a file (a download, CSV, GeoJSON, Parquet or
-    a shareable link to the data). Do not write files with COPY in `query`.
+    Use it when the user needs a file (CSV, GeoJSON or Parquet) or a shareable
+    link to the data, and the app has no download buttons for it (`query` says
+    when it does). Do not write files with COPY in `query`.
 
     - `sql`: one SELECT statement (CTEs are fine), the same SQL you would run
       with `query`. All rows are saved, not only the 50 `query` shows.
@@ -602,14 +603,16 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     """
     caller = CALLER_TOKEN.get()
     if _exports_disabled_for(caller):
-        return "SQL Error: exports are turned off for this app. Show the results in the chat instead."
+        return ("SQL Error: exports are turned off for this app. Show the results in the chat, "
+                "or point the user to the app's download buttons if it has them.")
     try:
         private = store_for_caller(caller).private
     except TileStoreError:
         private = True
     if private or granted_credentials(caller):
         return ("SQL Error: exports are not available yet for apps with private data. "
-                "Show the results in the chat instead.")
+                "Show the results in the chat, or point the user to the app's download "
+                "buttons if it has them.")
     fmt = (format or "csv").strip().lower()
     if fmt not in _EXPORT_FORMATS:
         return f"SQL Error: format must be one of {', '.join(_EXPORT_FORMATS)}."
