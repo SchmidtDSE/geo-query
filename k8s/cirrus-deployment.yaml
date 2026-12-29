@@ -66,11 +66,11 @@ spec:
         # The current release, the same digest prod pins (k8s/deployment.yaml).
         # Pinned by digest so both replicas converge on one build. APP_VERSION
         # below must match the tag; CI checks it.
-        image: ghcr.io/schmidtdse/geo-query:v0.18.0@sha256:66404213ff3898d8a9143b23f163299a325dfd69a53573fcb150155f2bb14a22
+        image: ghcr.io/schmidtdse/geo-query:v0.19.0@sha256:689c873acdfac5b0fc5a60facbefdee77eb31e08ec00916faac778f0548b6c49
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.18.0"
+          value: "v0.19.0"
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. The
         # server refuses to start if this directory holds no tokens.
