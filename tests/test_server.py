@@ -1592,6 +1592,27 @@ class TestExportResults:
         out = server.query("COPY (SELECT 1) TO 's3://public-output/x.csv'")
         assert out == server.writecheck.QUERY_WRITE_REFUSAL
 
+    def test_tool_list_hides_export_where_it_can_only_refuse(self, isolated_jobs, monkeypatch):
+        import anyio, server
+        from mcp.types import ListToolsRequest
+        handler = server.mcp._mcp_server.request_handlers[ListToolsRequest]
+
+        def names(caller):
+            token = server.CALLER_TOKEN.set(caller)
+            try:
+                result = anyio.run(handler, ListToolsRequest(method="tools/list"))
+            finally:
+                server.CALLER_TOKEN.reset(token)
+            return {t.name for t in result.root.tools}
+
+        assert "export_results" in names("public-app")
+        monkeypatch.setenv("EXPORT_DISABLED_CALLERS", "wyoming")
+        assert "export_results" not in names("wyoming")
+        assert {"query", "register_hex_tiles"} <= names("wyoming")
+        assert "export_results" in names("public-app")
+        monkeypatch.setattr(server, "granted_credentials", lambda caller: ("k",))
+        assert "export_results" not in names("private-app")
+
     def test_refuses_rows_of_a_no_download_dataset(self, isolated_jobs, monkeypatch):
         import server
         seen = self._capture(monkeypatch)
