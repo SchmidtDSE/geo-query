@@ -287,6 +287,7 @@ from s3config import granted_credentials, rewrite_sql_hrefs, unavailable_source_
 import querycache
 import uploads
 import writecheck
+import dataterms
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
 from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
@@ -630,6 +631,11 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     refusal = writecheck.single_select_error(sql, "export_results")
     if refusal:
         return refusal
+    # Rows of a dataset whose terms forbid downloads are not exported;
+    # summaries of it are (#388).
+    terms = dataterms.check(sql)
+    if not terms["allowed"]:
+        return f"SQL Error: {terms['terms']}"
     ext, options = _EXPORT_FORMATS[fmt]
     name = f"{_export_slug(title)}-{_secrets.token_hex(8)}.{ext}"
     copy_sql = f"COPY (\n{sql}\n) TO '{_export_base()}/{name}' ({options})"
@@ -1363,6 +1369,22 @@ def _start_memory_log() -> None:
     threading.Thread(target=loop, name="memory-log", daemon=True).start()
 
 
+async def _post_export_check(request):
+    """POST /exports/check (#388): {"sql": "..."} -> {allowed, dataset, terms}.
+    Whether a SELECT returns rows of a dataset whose STAC terms forbid
+    downloads, so glen's download buttons apply the same rule as
+    export_results. Not an MCP tool; models never see it."""
+    try:
+        body = await request.json()
+        sql = body["sql"]
+        if not isinstance(sql, str) or len(sql) > 1_000_000:
+            raise ValueError
+    except Exception:
+        return JSONResponse({"error": 'Send {"sql": "<one SELECT>"} as JSON.'}, status_code=400)
+    result = await anyio.to_thread.run_sync(dataterms.check, sql)
+    return JSONResponse(result)
+
+
 async def _put_upload(request):
     """PUT /uploads (#586): store the body, a GeoJSON, GeoParquet or parquet
     file, as parquet in the caller's private upload prefix, and return
@@ -1431,6 +1453,7 @@ if __name__ == "__main__":
     app.add_route("/readyz", _readyz, methods=["GET"])
     app.add_route("/version", _version, methods=["GET"])
     app.add_route("/uploads", _put_upload, methods=["PUT"])
+    app.add_route("/exports/check", _post_export_check, methods=["POST"])
 
     _tokens = _auth_tokens()
     if os.environ.get("MCP_AUTH_TOKENS_DIR", "").strip() and not _MCP_AUTH_TOKENS:

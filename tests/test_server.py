@@ -1592,6 +1592,28 @@ class TestExportResults:
         out = server.query("COPY (SELECT 1) TO 's3://public-output/x.csv'")
         assert out == server.writecheck.QUERY_WRITE_REFUSAL
 
+    def test_refuses_rows_of_a_no_download_dataset(self, isolated_jobs, monkeypatch):
+        import server
+        seen = self._capture(monkeypatch)
+        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
+            "allowed": False, "dataset": "kba", "terms": "This reads rows of KBA, whose terms do not allow downloads."})
+        out = server.export_results("SELECT * FROM 's3://public-kba/kba-2026-03/sites.parquet'")
+        assert out == "SQL Error: This reads rows of KBA, whose terms do not allow downloads."
+        assert not seen
+
+    def test_export_check_route(self, monkeypatch):
+        import server
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
+            "allowed": "kba" not in sql, "dataset": None, "terms": None})
+        app = Starlette()
+        app.add_route("/exports/check", server._post_export_check, methods=["POST"])
+        client = TestClient(app)
+        assert client.post("/exports/check", json={"sql": "SELECT 1"}).json()["allowed"] is True
+        assert client.post("/exports/check", json={"sql": "SELECT * FROM kba"}).json()["allowed"] is False
+        assert client.post("/exports/check", json={"query": "SELECT 1"}).status_code == 400
+
     def test_query_never_writes_for_callers_with_private_data(self, isolated_jobs, monkeypatch):
         import server
         monkeypatch.delenv("QUERY_WRITES", raising=False)
