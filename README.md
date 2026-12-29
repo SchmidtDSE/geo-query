@@ -236,6 +236,7 @@ If every pod's imageID matches the pinned digest, prod is current and consistent
 ### Tools
 
 - `query(sql, s3_endpoint?, s3_scope?, s3_region?, s3_url_style?)` - Execute DuckDB SQL against S3 parquet files. It also accepts `s3_key` and `s3_secret` from a server-side proxy, but does not offer them to the model (see Private S3 data). The old argument name `sql_query` is still accepted.
+- `export_results(sql, format?, title?)` - Save the result of one SELECT as a file the user downloads (CSV, GeoJSON or Parquet) and return its link. See Exports.
 
 Dataset discovery is not part of this server (#528). Clients find datasets, paths and column schemas with their own STAC tools (glen answers `get_schema` and `get_stac_details` in the browser) or from the [public STAC catalog](https://s3-west.nrp-nautilus.io/public-data/stac/catalog.json). `query` and `register_hex_tiles` accept the catalog's published https paths as-is and read them as `s3://`.
 
@@ -366,6 +367,15 @@ When the file has a geometry column, the parquet gains `h0`, `h8` and `h10` colu
 Each caller's `query` connections get the read-only key, scoped to its own prefix, `uploads/<token name>/`. Any other path in the bucket, another caller's uploads or the tiles, uses the default credentials and is refused. Apps that share a token share a prefix, where a file can be found only by someone who already has it, since its name is its hash. An app that needs its uploads kept from other apps gets its own token.
 
 The file is parsed on a connection that holds no key and can read only the upload's temporary directory, with only GDAL's GeoJSON driver allowed. A separate connection, holding only the tile key scoped to `uploads/`, copies the result to the bucket. Uploads sit at the bucket root, not under a deployment's tile prefix, so one lifecycle rule (30 days on `uploads/`) covers every deployment sharing the bucket.
+
+### Exports
+
+`export_results` is the route for files a user downloads (#388). It takes one SELECT, and the server writes the whole result with `COPY` to a name it chooses: a slug of the model's `title` plus 16 random hex characters, so a link cannot be guessed. Public exports go anonymously to `EXPORT_BASE` (default `s3://public-output/exports`), which expires objects after 30 days, and the link uses `EXPORT_PUBLIC_URL` (default `https://s3-west.nrp-nautilus.io/public-output/exports`). The SQL runs in a query worker with the same checks, time limit and slot as `query`.
+
+- `EXPORTS=off` turns the tool off for every caller; `EXPORT_DISABLED_CALLERS` (comma-separated token names) turns it off for some. glen apps can also hide the tool with the MCP plugin's `exclude`.
+- Callers with granted private sources or a private tile store are refused for now. Their exports will go to their own store and be served behind their token, like their tiles.
+- `QUERY_WRITES=refuse` makes `query` refuse `COPY`, `EXPORT` and `ATTACH` (checked with DuckDB's parser), so `export_results` is the only way a model writes a file. Default `allow`: models in benchmark runs still write scratch files to `public-output`.
+- `register_hex_tiles` and `export_results` accept exactly one SELECT in `sql`, since they place it inside their own statements.
 
 ### Repeated queries
 

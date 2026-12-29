@@ -201,7 +201,6 @@ FRAGMENTS = {
     "h3-guide.md:e9f7c24138": "CTE fragment referencing undefined `countries`/`carbon_data` relations (one fraction per native cell)",
     "h3-guide.md:db0d89b068": "two-query block over generic `value`/`class` columns (SUM vs MODE illustration)",
     "h3-guide.md:b774ac61d1": "single-layer fractional overlay over a literal `class` column; no mapped dataset uses that column name (cwhr13 uses `whr13num`)",
-    "h3-guide.md:ae094c7f8c": "COPY to a write path with a `SELECT ...` ellipsis (export idiom)",
     # --- query-optimization.md ---
     "query-optimization.md:2f7793ba77": "bare JOIN clause (include-h0-in-join idiom)",
     "query-optimization.md:e103e0c492": "`read_parquet('…')` ellipsis placeholder (DESCRIBE-to-find-a-column idiom)",

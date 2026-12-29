@@ -3,6 +3,7 @@ from memstat import read_memory as _read_memory, instance_memory as _instance_me
 import functools
 import os
 import re
+import secrets as _secrets
 import socket
 import threading
 import time
@@ -285,6 +286,7 @@ TOOL_INJECTED_CONTEXT = f"""
 from s3config import granted_credentials, rewrite_sql_hrefs, unavailable_source_error
 import querycache
 import uploads
+import writecheck
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
 from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
@@ -353,7 +355,7 @@ def geotiff_read_error(sql: str) -> str | None:
 
 
 
-def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, stop: threading.Event = None) -> str:
+def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint: str = None, s3_scope: str = None, s3_region: str = None, s3_url_style: str = None, stop: threading.Event = None, allow_writes: bool = False) -> str:
     """Placeholder (overwritten below)."""
     print(f"🔍 Executing [{CALLER.get()}]: {sql_query}", file=sys.stderr)
     # Published https paths from any STAC client run as-is (#528).
@@ -367,6 +369,12 @@ def query(sql_query: str, s3_key: str = None, s3_secret: str = None, s3_endpoint
     refusal = geotiff_read_error(sql_query)
     if refusal:
         return refusal
+    # With QUERY_WRITES=refuse, files are written only by export_results (#388),
+    # which passes allow_writes for the COPY it builds itself.
+    if not allow_writes:
+        refusal = writecheck.write_statement_error(sql_query)
+        if refusal:
+            return refusal
     # A granted private source whose key files cannot be read is refused by
     # name, rather than failing as an opaque S3 error (#639).
     refusal = unavailable_source_error(CALLER_TOKEN.get(), sql_query)
@@ -538,6 +546,105 @@ def _advertise_sql_only(tool_name: str) -> None:
 
 
 _advertise_sql_only("query")
+
+
+# -------------------------------------------------------------------------
+# 8a. EXPORTS — one route for files the user downloads (#388)
+# -------------------------------------------------------------------------
+# Public exports go to public-output on NRP Ceph, written anonymously like any
+# public write, under a name the server chooses: a slug of the model's title and
+# a random part, so links cannot be guessed. The bucket expires objects after
+# 30 days. Exports for callers with private sources or a private store are
+# refused until they get their own store and route (the second half of #388).
+_EXPORT_FORMATS = {
+    "csv": ("csv", "FORMAT CSV, HEADER"),
+    "parquet": ("parquet", "FORMAT PARQUET"),
+    "geojson": ("geojson", "FORMAT GDAL, DRIVER 'GeoJSON'"),
+}
+
+
+def _export_base() -> str:
+    return os.environ.get("EXPORT_BASE", "s3://public-output/exports").rstrip("/")
+
+
+def _export_public_url() -> str:
+    return os.environ.get(
+        "EXPORT_PUBLIC_URL", "https://s3-west.nrp-nautilus.io/public-output/exports").rstrip("/")
+
+
+def _exports_disabled_for(caller: str) -> bool:
+    """EXPORTS=off turns the tool off for every caller; EXPORT_DISABLED_CALLERS
+    (comma-separated token names) for some. Read per call."""
+    if os.environ.get("EXPORTS", "on").strip().lower() == "off":
+        return True
+    off = {c.strip() for c in os.environ.get("EXPORT_DISABLED_CALLERS", "").split(",") if c.strip()}
+    return bool(caller) and caller in off
+
+
+def _export_slug(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")[:40].strip("-")
+    return slug or "export"
+
+
+def export_results(sql: str, format: str = "csv", title: str = "", stop: threading.Event = None) -> str:
+    """Save the result of a SELECT as a file the user can download, and return its link.
+
+    Use it when the user asks for a file (a download, CSV, GeoJSON, Parquet or
+    a shareable link to the data). Do not write files with COPY in `query`.
+
+    - `sql`: one SELECT statement (CTEs are fine), the same SQL you would run
+      with `query`. All rows are saved, not only the 50 `query` shows.
+    - `format`: "csv" (default), "geojson" (needs a GEOMETRY column) or
+      "parquet".
+    - `title`: a few words naming the data, used in the file name.
+
+    Give the user the returned link as is. Links expire after 30 days.
+    """
+    caller = CALLER_TOKEN.get()
+    if _exports_disabled_for(caller):
+        return "SQL Error: exports are turned off for this app. Show the results in the chat instead."
+    try:
+        private = store_for_caller(caller).private
+    except TileStoreError:
+        private = True
+    if private or granted_credentials(caller):
+        return ("SQL Error: exports are not available yet for apps with private data. "
+                "Show the results in the chat instead.")
+    fmt = (format or "csv").strip().lower()
+    if fmt not in _EXPORT_FORMATS:
+        return f"SQL Error: format must be one of {', '.join(_EXPORT_FORMATS)}."
+    sql = (sql or "").strip().rstrip(";").strip()
+    refusal = writecheck.single_select_error(sql, "export_results")
+    if refusal:
+        return refusal
+    ext, options = _EXPORT_FORMATS[fmt]
+    name = f"{_export_slug(title)}-{_secrets.token_hex(8)}.{ext}"
+    copy_sql = f"COPY (\n{sql}\n) TO '{_export_base()}/{name}' ({options})"
+    result = query(copy_sql, stop=stop, allow_writes=True)
+    if result.startswith("SQL Error") or result.startswith(TIME_LIMIT_MESSAGE[:40]):
+        return result
+    rows = re.search(r"(\d+)", result.split("\n", 2)[-1])
+    count = f"{int(rows.group(1)):,} rows" if rows else "the result"
+    print(f"📦 Export [{CALLER.get()}] {fmt} {count} {name}", file=sys.stderr)
+    return (f"Saved {count} as {fmt.upper()}: {_export_public_url()}/{name}\n"
+            f"Give the user this link. It expires in 30 days.")
+
+
+async def _export_results_tool(sql: str, format: str = "csv", title: str = "") -> str:
+    # Takes a query slot like `query`; a cancelled request kills its worker.
+    stop = threading.Event()
+    try:
+        return await anyio.to_thread.run_sync(
+            functools.partial(export_results, sql, format, title, stop=stop),
+            limiter=_QUERY_LIMITER, abandon_on_cancel=QUERY_WORKER is not None)
+    except BaseException:
+        stop.set()
+        raise
+
+
+_export_results_tool.__name__ = "export_results"
+mcp.tool(name="export_results", description=export_results.__doc__,
+         structured_output=False)(_export_results_tool)
 
 # -------------------------------------------------------------------------
 # 8b. TILE ENDPOINT — dynamic MVT for H3 hex visualization (see issue #4)
@@ -835,7 +942,10 @@ def register_hex_tiles(
     except TileStoreError as e:
         return {"status": "failed", "error": str(e)}
     grantee = CALLER_TOKEN.get() if store.private else ""
-    refusal = geotiff_read_error(sql) or unavailable_source_error(grantee, sql)
+    # The SQL is placed inside the build's own statements, so it must be one
+    # SELECT: a second statement would run alongside the build (#388).
+    refusal = (writecheck.single_select_error(sql, "register_hex_tiles")
+               or geotiff_read_error(sql) or unavailable_source_error(grantee, sql))
     if refusal:
         return {"status": "failed", "error": refusal.removeprefix("SQL Error: ")}
     # A fresh connection per call, closed on return (#519). The probes run the

@@ -430,14 +430,3 @@ FROM read_parquet('<STAC_HEX_PATH_SINGLE_PARTITION>');
 | ≈ 1 | One row per hex — check `_cng_fid` presence; if vector, tiling dedup still applies to attribute sums |
 | > 1, integer-ish | Overlapping polygons — use DISTINCT (or Problem 4 if `length_*` columns / no area columns) |
 | >> 1, non-integer | Raster pixels — use GROUP BY + SUM/AVG/MODE |
-
-## Generating Output Files
-<!-- prov: issue=#60 models=unrecorded added=2026-04-16 cell=none tier=core -->
-
-```sql
-COPY (SELECT ...) TO 's3://public-output/unique-file-name.csv' (FORMAT CSV, HEADER, OVERWRITE_OR_IGNORE);
-```
-
-Then tell the user the *public https* address (note the use of the public, not private endpoint): it should have the format like: `https://s3-west.nrp-nautilus.io/public-output/unique-file-name.csv` (adjust `unique-file-name.csv` part appropriately.)
-
-**Note:** s3://public-output has a 30-day expiration and 1 Gb object size limit. CORS headers will permit files to be placed here and rendered by other tools.

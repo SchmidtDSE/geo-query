@@ -1514,6 +1514,92 @@ class TestMarkerReadsUncached:
         assert calls
 
 
+class TestExportResults:
+    """export_results: the one route for files users download (#388)."""
+
+    def _capture(self, monkeypatch, result="|   Count |\n|--------:|\n|    1234 |"):
+        import server
+        seen = {}
+        def fake_query(sql, *a, allow_writes=False, **k):
+            seen["sql"], seen["allow_writes"] = sql, allow_writes
+            return result
+        monkeypatch.setattr(server, "query", fake_query)
+        return seen
+
+    def test_tool_is_exposed(self):
+        import anyio, server
+        from server import mcp
+        tools = {t.name: t for t in anyio.run(mcp.list_tools)}
+        assert "export_results" in tools
+        assert tools["export_results"].description == server.export_results.__doc__
+        assert set(tools["export_results"].inputSchema["properties"]) == {"sql", "format", "title"}
+
+    def test_writes_to_a_random_name_under_the_export_base(self, isolated_jobs, monkeypatch):
+        import server
+        monkeypatch.setenv("EXPORT_BASE", "s3://bucket/exports")
+        monkeypatch.setenv("EXPORT_PUBLIC_URL", "https://host/bucket/exports")
+        seen = self._capture(monkeypatch)
+        out = server.export_results("SELECT 1 AS a;", "geojson", title="Parks by County!")
+        assert seen["allow_writes"] is True
+        assert seen["sql"].startswith("COPY (\nSELECT 1 AS a\n) TO 's3://bucket/exports/parks-by-county-")
+        assert seen["sql"].endswith(".geojson' (FORMAT GDAL, DRIVER 'GeoJSON')")
+        assert "1,234 rows" in out
+        assert "https://host/bucket/exports/parks-by-county-" in out
+        out2 = server.export_results("SELECT 1 AS a", title="Parks by County!")
+        assert out2.split(": ")[1].split("\n")[0] != out.split(": ")[1].split("\n")[0]
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT 1; SELECT 2",
+        "COPY (SELECT 1) TO 's3://b/x.csv'",
+        "SELECT 1) TO 's3://b/y.csv' (FORMAT CSV); COPY (SELECT 1",
+    ])
+    def test_refuses_anything_but_one_select(self, isolated_jobs, monkeypatch, sql):
+        import server
+        seen = self._capture(monkeypatch)
+        assert server.export_results(sql).startswith("SQL Error: export_results")
+        assert not seen
+
+    def test_refuses_unknown_format(self, isolated_jobs, monkeypatch):
+        import server
+        seen = self._capture(monkeypatch)
+        assert "format must be one of" in server.export_results("SELECT 1", "xlsx")
+        assert not seen
+
+    def test_off_for_the_deployment_or_a_caller(self, isolated_jobs, monkeypatch):
+        import server
+        seen = self._capture(monkeypatch)
+        monkeypatch.setenv("EXPORTS", "off")
+        assert "turned off" in server.export_results("SELECT 1")
+        monkeypatch.delenv("EXPORTS")
+        monkeypatch.setenv("EXPORT_DISABLED_CALLERS", "app-a, app-b")
+        token = server.CALLER_TOKEN.set("app-b")
+        try:
+            assert "turned off" in server.export_results("SELECT 1")
+        finally:
+            server.CALLER_TOKEN.reset(token)
+        assert not seen
+
+    def test_refused_for_callers_with_private_sources(self, isolated_jobs, monkeypatch):
+        import server
+        seen = self._capture(monkeypatch)
+        monkeypatch.setattr(server, "granted_credentials", lambda caller: ("k",))
+        assert "private data" in server.export_results("SELECT 1")
+        assert not seen
+
+    def test_query_refuses_writes_only_when_set(self, isolated_jobs, monkeypatch):
+        import server
+        monkeypatch.setenv("QUERY_WRITES", "refuse")
+        out = server.query("COPY (SELECT 1) TO 's3://public-output/x.csv'")
+        assert out == server.writecheck.QUERY_WRITE_REFUSAL
+
+    def test_register_refuses_a_second_statement(self, isolated_jobs):
+        import server
+        r = server.register_hex_tiles(
+            sql="SELECT h3_latlng_to_cell(37.8, -122.3, 5) AS h5, 1.0 AS val; SELECT 2", agg="AVG")
+        assert r["status"] == "failed"
+        assert "exactly one SELECT" in r["error"]
+
+
 class TestHexStatusRobustness:
     """A slow or flaky tile store must not turn a live build into "unknown",
     nor hold a status poll long past its wait_seconds (bench, 2026-12-29)."""
