@@ -70,6 +70,11 @@ spec:
                   - key: topology.kubernetes.io/region
                     operator: In
                     values: ["us-west"]
+                  # Excluded nodes, revisited in #673. Requests
+                  # over ~1.2 KB never reach pods on gpu06 (2026-12-30, #669).
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["nautilus-it-gpu06.fullerton.edu"]
       containers:
       - name: server
         image: ghcr.io/schmidtdse/geo-query:v0.20.0@sha256:2c93373e4c06146afc8ad076e878e2ff7a75be178785ab9193813fb63dbb71a2
