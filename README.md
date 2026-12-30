@@ -291,6 +291,8 @@ pytest --cov=. tests/
 - `PRIVATE_CALLERS` - comma-separated token names of apps behind a login, whose tiles and exports go to a private store (see [Private apps](#private-apps))
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `PUBLIC_TILE_BASE` - where tiles of public data go when that is not `TILE_BUCKET_BASE`, for example `s3://public-output` (see [Public tiles outside the private bucket](#public-tiles-outside-the-private-bucket))
+- `PUBLIC_UPLOAD_BASE` - where public callers' uploads go when that is not the private tile bucket, for example `s3://public-output/uploads` (see [Uploaded tables](#uploaded-tables))
+- `PUBLIC_QUERY_CACHE_BASE` - where public callers' cached results go, for example `s3://public-output/query-cache`, or `off` for none (see [Repeated queries](#repeated-queries)). Needs `TILE_NAME_KEY`
 - `TILE_VERIFY_SECONDS` - how long a public tile file is served before its ETag is checked again (default 60)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
@@ -373,7 +375,7 @@ The store is its `TILE_STORES` entry, or a prefix of the private tile bucket. Wi
 
 ### Public tiles outside the private bucket
 
-Public data does not need a key or a private bucket. With `PUBLIC_TILE_BASE` set, for example to `s3://public-output`, a caller that is not private and has no private store gets its tiles written there anonymously, on the default S3 endpoint (#685). Callers with private data, the query cache, uploads and private exports stay in `TILE_BUCKET_BASE`.
+Public data does not need a key or a private bucket. With `PUBLIC_TILE_BASE` set, for example to `s3://public-output`, a caller that is not private and has no private store gets its tiles written there anonymously, on the default S3 endpoint (#685). Callers with private data, the query cache, uploads and private exports stay in `TILE_BUCKET_BASE`; `PUBLIC_UPLOAD_BASE` and `PUBLIC_QUERY_CACHE_BASE` do the same for public callers' uploads and cached results.
 
 Such a bucket may accept writes from anyone and expire its objects, so the server checks a tileset before using it:
 
@@ -395,6 +397,8 @@ Each caller's `query` connections get the read-only key, scoped to its own prefi
 
 The file is parsed on a connection that holds no key and can read only the upload's temporary directory, with only GDAL's GeoJSON driver allowed. A separate connection, holding only the tile key scoped to `uploads/`, copies the result to the bucket. Uploads sit at the bucket root, not under a deployment's tile prefix, so one lifecycle rule (30 days on `uploads/`) covers every deployment sharing the bucket.
 
+**Public callers elsewhere.** With `PUBLIC_UPLOAD_BASE` set, a public caller (not in `PRIVATE_CALLERS`, no granted source, no `TILE_STORES` entry) has its uploads written there with no key, on the default S3 endpoint, and its queries read them as any public file (#689). Anyone may be able to write to such a bucket, so each upload gets a random 64-character name instead of the file's hash: a name that could be computed from the file could also be overwritten. The same file uploaded twice is stored twice. Anyone who has the path can read the file, so use a bucket that cannot be listed. Private callers' uploads stay in the private bucket, and uploads made before the setting stay readable.
+
 ### Exports
 
 `export_results` is the route for files a user downloads (#388). It takes one SELECT, and the server writes the whole result with `COPY` to a name it chooses: a slug of the model's `title` plus 16 random hex characters, so a link cannot be guessed. Public exports go anonymously to `EXPORT_BASE` (default `s3://public-output/exports`), which expires objects after 30 days, and the link uses `EXPORT_PUBLIC_URL` (default `https://s3-west.nrp-nautilus.io/public-output/exports`). The SQL runs in a query worker with the same checks, time limit and slot as `query`.
@@ -412,7 +416,7 @@ A report app sends the same opening SQL for every visitor. With a private tile b
 
 The key is a hash of the SQL, the `s3_endpoint`, `s3_scope`, `s3_region` and `s3_url_style` arguments, the image's `GIT_SHA`, and a fingerprint of the files the SQL reads (below). When the caller is private, or the SQL reads the upload store, the caller's token name is part of the key too, so such a result is served only to that caller.
 
-Only one SELECT, WITH or FROM statement is cached. It must not contain a write or a setting change, a function whose value changes between runs (`random()`, `now()`, sampling), `s3_key` or `s3_secret`, or a path in `s3://public-output`, whose files agents rewrite in place (#571). Errors are not cached. A cached result's text is unchanged; its `_meta` carries `geo-query/cache: {"hit": true, "age_seconds": N}`, which the model does not see, and the server log says `cached`.
+Only one SELECT, WITH or FROM statement is cached. It must not contain a write or a setting change, a function whose value changes between runs (`random()`, `now()`, sampling), `s3_key` or `s3_secret`, or a path in `s3://public-output`, whose files agents rewrite in place (#571), other than an upload in `PUBLIC_UPLOAD_BASE`. Errors are not cached. A cached result's text is unchanged; its `_meta` carries `geo-query/cache: {"hit": true, "age_seconds": N}`, which the model does not see, and the server log says `cached`.
 
 Before each lookup the server lists the files the SQL names (#620): every `s3://` or `https://` path written as a string literal, after the https-to-s3 rewrite, globs included. Each file's path, size and last-modified time go into the key, so a file rewritten in place, or a new hex partition, gives a new key and the query runs again. The listing uses the caller's read credentials on its own locked-down connection, never runs caller SQL, and reads no file content: one S3 LIST per glob and one HEAD per plain path, about 0.1 s for a 122-file `h0=*` glob.
 
@@ -420,7 +424,9 @@ When every path resolves, the entry lives `QUERY_CACHE_SOURCE_TTL` (seconds, def
 
 `QUERY_CACHE_MAX_BYTES` caps an entry (default 1 MiB). `QUERY_CACHE_EPOCH` is part of every key: change it to drop every entry at once. Expired entries are overwritten on the next miss; a lifecycle rule on `query-cache/` removes the rest.
 
-The cache fails open. Its connection gives up on S3 after `QUERY_CACHE_TIMEOUT` seconds (default 2) with no retries. A failure other than a missing entry (an outage, a timeout, refused credentials) turns the cache off on that replica for `QUERY_CACHE_BACKOFF` seconds (default 60), and queries run as if there were no cache. A store outage, such as the weekly rustfs restart, so costs each replica at most one slow lookup a minute.
+**Public callers elsewhere.** With `PUBLIC_QUERY_CACHE_BASE` set to an `s3://` path, public callers' entries are written there with no key, on the default S3 endpoint (#689); `off` gives them no cache. Private callers' entries stay in the private bucket. Since anyone may be able to write there, each entry is signed, and its name is keyed, with keys derived from `TILE_NAME_KEY`. An entry the server did not write, or one changed or copied from another name, counts as missing. Without `TILE_NAME_KEY` public callers get no cache there, and the server warns at startup.
+
+The cache fails open. Its connection gives up on S3 after `QUERY_CACHE_TIMEOUT` seconds (default 2) with no retries. A failure other than a missing entry (an outage, a timeout, refused credentials) turns the cache in that place off on that replica for `QUERY_CACHE_BACKOFF` seconds (default 60), and queries run as if there were no cache. A store outage, such as the weekly rustfs restart, so costs each replica at most one slow lookup a minute.
 
 ### Deploying private apps without a separate server
 

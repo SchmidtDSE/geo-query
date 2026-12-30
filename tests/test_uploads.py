@@ -203,6 +203,50 @@ class TestStore:
             con.close()
 
 
+class TestPublicBase:
+    """Public callers' uploads outside the private bucket (#689)."""
+
+    @pytest.fixture
+    def public(self, local_base, monkeypatch, tmp_path):
+        monkeypatch.setenv("PUBLIC_UPLOAD_BASE", str(tmp_path / "public"))
+        monkeypatch.setenv("PRIVATE_CALLERS", "app-p")
+        for var in ("TILE_STORES", "S3_SOURCES", "S3_SOURCES_PRIVATE"):
+            monkeypatch.delenv(var, raising=False)
+        return tmp_path / "public"
+
+    def test_public_upload_has_a_random_name(self, public):
+        import hashlib
+        body = geojson(POINT)
+        first, again = (uploads.store_upload("app-a", body) for _ in range(2))
+        assert first["path"].startswith(f"{public}/app-a/") and first["rows"] == 1
+        assert first["path"] != again["path"] and not again["existed"]
+        assert hashlib.sha256(body).hexdigest() not in first["path"]
+        assert rows(first["path"], "SELECT count(*) FROM t") == [(1,)]
+
+    def test_private_upload_stays(self, public, local_base):
+        r = uploads.store_upload("app-p", geojson(POINT))
+        assert r["path"].startswith(f"{local_base}/app-p/")
+        assert uploads.store_upload("app-p", geojson(POINT))["existed"]
+
+    def test_private_caller_needs_the_private_store(self, public, monkeypatch):
+        monkeypatch.delenv("UPLOAD_BASE")
+        assert uploads.enabled_for("app-a") and not uploads.enabled_for("app-p")
+        with pytest.raises(uploads.UploadError) as e:
+            uploads.store_upload("app-p", geojson(POINT))
+        assert e.value.status == 404 and uploads.problem() is None
+
+    def test_writer_holds_no_server_key(self, bucket_env, monkeypatch, tmp_path):
+        monkeypatch.setenv("PUBLIC_UPLOAD_BASE", "s3://public-output/uploads")
+        con = uploads._public_writer_connection(str(tmp_path))
+        got = con.sql("SELECT name, secret_string FROM duckdb_secrets()").fetchall()
+        assert [g[0] for g in got] == ["s3"] and "WRITE-ID" not in got[0][1]
+        con.close()
+
+    def test_base_must_be_s3(self, bucket_env, monkeypatch):
+        monkeypatch.setenv("PUBLIC_UPLOAD_BASE", "https://example.org/x")
+        assert "PUBLIC_UPLOAD_BASE" in uploads.problem()
+
+
 class TestRoute:
     """PUT /uploads behind the bearer middleware, as server.py mounts it."""
 

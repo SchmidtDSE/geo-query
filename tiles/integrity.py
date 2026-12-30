@@ -47,11 +47,16 @@ class StorageUnavailable(Exception):
 # Signatures
 # ---------------------------------------------------------------------------
 
-def _signing_key() -> bytes:
+def derived_key(purpose: bytes) -> bytes:
+    """A key for one purpose, derived from TILE_NAME_KEY; b"" when it is unset."""
     key = os.environ.get("TILE_NAME_KEY", "").strip()
     if not key:
         return b""
-    return hmac.new(key.encode("utf-8"), b"tile-marker-signature-v1", hashlib.sha256).digest()
+    return hmac.new(key.encode("utf-8"), purpose, hashlib.sha256).digest()
+
+
+def _signing_key() -> bytes:
+    return derived_key(b"tile-marker-signature-v1")
 
 
 def is_signed_location(uri: str) -> bool:

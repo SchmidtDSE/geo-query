@@ -158,7 +158,7 @@ class TestFailOpen:
 
     @pytest.fixture(autouse=True)
     def reset(self, monkeypatch):
-        monkeypatch.setattr(querycache, "_off_until", 0.0)
+        monkeypatch.setattr(querycache, "_off_until", {})
 
     def _failing_connection(self, monkeypatch, message):
         class Boom:
@@ -169,7 +169,7 @@ class TestFailOpen:
                 raise RuntimeError(message)
 
             execute = sql
-        monkeypatch.setattr(querycache, "_connection", lambda: Boom())
+        monkeypatch.setattr(querycache, "_connection", lambda where: Boom())
 
     def test_outage_turns_the_cache_off(self, local_cache, monkeypatch):
         key = querycache.key_for(SQL)
@@ -183,7 +183,7 @@ class TestFailOpen:
         monkeypatch.setenv("QUERY_CACHE_BASE", "s3://private-x/query-cache")
         self._failing_connection(monkeypatch, "HTTP Error: HTTP HEAD error checking "
                                  "'s3://private-x/query-cache/k.parquet' (HTTP 404 Not Found)")
-        assert querycache.lookup("k") is None
+        assert querycache.lookup("s3://private-x/query-cache/k.parquet") is None
         assert querycache.key_for(SQL) is not None
 
     def test_failed_store_turns_the_cache_off(self, local_cache, monkeypatch):
@@ -194,18 +194,135 @@ class TestFailOpen:
     def test_back_on_after_the_backoff(self, local_cache, monkeypatch):
         monkeypatch.setenv("QUERY_CACHE_BACKOFF", "0")
         self._failing_connection(monkeypatch, "HTTP Error: timeout")
-        querycache.lookup("k")
+        querycache.lookup(querycache.key_for(SQL))
         assert querycache.key_for(SQL) is not None
 
     def test_connection_fails_fast(self, local_cache, monkeypatch):
-        monkeypatch.setattr(querycache, "_con", None)
+        monkeypatch.setattr(querycache, "_cons", {})
         monkeypatch.setenv("QUERY_CACHE_TIMEOUT", "2")
         # On a cursor, which is what every call uses: a plain SET reached only
         # the parent connection, and cursors kept 30 s and three retries.
-        cur = querycache._connection().cursor()
+        cur = querycache._connection(str(local_cache)).cursor()
         settings = dict(cur.sql("SELECT name, value FROM duckdb_settings() "
                                 "WHERE name IN ('http_timeout', 'http_retries')").fetchall())
         assert settings == {"http_timeout": "2", "http_retries": "0"}
+
+
+class TestPublicBase:
+    """Public callers' entries in a bucket anyone can write (#689)."""
+
+    @pytest.fixture
+    def public(self, local_cache, monkeypatch, tmp_path):
+        monkeypatch.setenv("PUBLIC_QUERY_CACHE_BASE", str(tmp_path / "public"))
+        monkeypatch.setenv("TILE_NAME_KEY", "test-key")
+        monkeypatch.setenv("PRIVATE_CALLERS", "app-p")
+        monkeypatch.delenv("TILE_STORES", raising=False)
+        monkeypatch.setattr(querycache, "_off_until", {})
+        monkeypatch.setattr(querycache, "_cons", {})
+        return tmp_path / "public"
+
+    def _forge(self, path, select):
+        import duckdb
+        duckdb.connect().sql(f"COPY ({select}) TO '{path}' (FORMAT parquet)")
+
+    def test_only_public_callers_use_it(self, public, local_cache, monkeypatch):
+        assert querycache.key_for(SQL, caller="app-a").startswith(f"{public}/")
+        assert querycache.key_for(SQL, caller="app-p").startswith(f"{local_cache}/")
+        # A private store of its own counts as private, even an unreadable one.
+        monkeypatch.setenv("TILE_STORES", '{"app-s": {"base": "s3://own/t", "key_id_file": "/no"}}')
+        assert querycache.key_for(SQL, caller="app-s").startswith(f"{local_cache}/")
+
+    def test_round_trip(self, public):
+        path = querycache.key_for(SQL, caller="app-a")
+        assert querycache.lookup(path) is None
+        querycache.store(path, "| n |\n| 42 |")
+        assert querycache.lookup(path)[0] == "| n |\n| 42 |"
+
+    def test_name_needs_the_key(self, public, monkeypatch):
+        first = querycache.key_for(SQL)
+        monkeypatch.setenv("TILE_NAME_KEY", "another")
+        assert querycache.key_for(SQL) != first
+
+    @pytest.mark.parametrize("select", [
+        "SELECT 'forged' AS result, epoch(now())::DOUBLE AS created_at, 'abc' AS sig",
+        "SELECT 'forged' AS result, epoch(now())::DOUBLE AS created_at",
+        "SELECT 'forged' AS result, epoch(now())::DOUBLE AS created_at, NULL::VARCHAR AS sig",
+        "SELECT 1 AS x",
+    ])
+    def test_forged_entry_is_a_miss(self, public, select):
+        path = querycache.key_for(SQL)
+        querycache.store(path, "real")
+        self._forge(path, select)
+        assert querycache.lookup(path) is None
+        assert querycache.key_for(SQL) == path  # the cache stays on
+
+    def test_changed_or_copied_entry_is_a_miss(self, public):
+        import shutil
+        path, other = querycache.key_for(SQL), querycache.key_for("SELECT 1")
+        querycache.store(path, "real")
+        shutil.copy(path, other)
+        assert querycache.lookup(other) is None
+        self._forge(f"{path}.new", f"SELECT 'forged' AS result, created_at, sig FROM read_parquet('{path}')")
+        shutil.move(f"{path}.new", path)
+        assert querycache.lookup(path) is None
+
+    def test_not_parquet_is_a_miss(self, public):
+        path = querycache.key_for(SQL)
+        querycache.store(path, "real")
+        with open(path, "wb") as f:
+            f.write(b"overwritten")
+        assert querycache.lookup(path) is None
+        assert querycache.key_for(SQL) == path
+
+    def test_no_cache_without_a_signing_key(self, public, monkeypatch):
+        assert querycache.public_problem() is None
+        monkeypatch.delenv("TILE_NAME_KEY")
+        assert querycache.key_for(SQL) is None
+        assert "TILE_NAME_KEY" in querycache.public_problem()
+        assert querycache.key_for(SQL, caller="app-p")
+
+    def test_off_is_for_public_callers_only(self, public, monkeypatch):
+        monkeypatch.setenv("PUBLIC_QUERY_CACHE_BASE", "off")
+        assert querycache.key_for(SQL) is None and querycache.public_problem() is None
+        assert querycache.key_for(SQL, caller="app-p")
+
+    def test_missing_object_answers_403(self, public, monkeypatch):
+        import duckdb
+        monkeypatch.setenv("PUBLIC_QUERY_CACHE_BASE", "s3://public-output/query-cache")
+
+        class Con:
+            def cursor(self):
+                return self
+
+            def sql(self, *_):
+                raise duckdb.HTTPException("HTTP GET error reading 'x' (HTTP 403 Forbidden)")
+        monkeypatch.setattr(querycache, "_connection", lambda where: Con())
+        path = querycache.key_for(SQL)
+        assert querycache.lookup(path) is None and querycache.key_for(SQL) == path
+
+    def test_refusal_stays_a_failure_in_the_private_store(self, local_cache, monkeypatch):
+        import duckdb
+        assert not querycache._absent_object(duckdb.HTTPException("HTTP 403 Forbidden"))
+
+    def test_trouble_in_one_store_leaves_the_other_on(self, public):
+        querycache._trip(str(public), "store", RuntimeError("x"))
+        assert querycache.key_for(SQL) is None
+        assert querycache.key_for(SQL, caller="app-p")
+
+    def test_public_connection_holds_no_tile_key(self, public, monkeypatch):
+        monkeypatch.setenv("PUBLIC_QUERY_CACHE_BASE", "s3://public-output/query-cache")
+        monkeypatch.setenv("TILE_WRITE_KEY_ID", "TK")
+        con = querycache._connection("s3://public-output/query-cache")
+        secrets = con.sql("SELECT name, secret_string FROM duckdb_secrets()").fetchall()
+        assert [s[0] for s in secrets] == ["s3"] and "TK" not in secrets[0][1]
+
+    def test_public_uploads_are_cached_per_caller(self, public, monkeypatch):
+        monkeypatch.setenv("PUBLIC_UPLOAD_BASE", "s3://public-output/uploads")
+        sql = "SELECT * FROM read_parquet('s3://public-output/uploads/app-a/f.parquet')"
+        a = querycache.key_for(sql, caller="app-a")
+        assert a and a != querycache.key_for(sql, caller="app-b")
+        both = sql + " UNION ALL FROM read_parquet('s3://public-output/x.parquet')"
+        assert querycache.key_for(both, caller="app-a") is None
 
 
 LANDFIRE = "s3://public-landfire/landfire-2016-evt/hex/h0=*/data_0.parquet"

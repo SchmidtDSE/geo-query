@@ -277,6 +277,14 @@ def is_private_caller(caller: str) -> bool:
     return bool(caller) and (caller in private_callers() or has_grants(caller))
 
 
+def is_public_caller(caller: str) -> bool:
+    """True when `caller`'s files may go to public storage: it is not private
+    and has no TILE_STORES entry, readable or not."""
+    cfg = _configured().get(caller) if caller else None
+    own = isinstance(cfg, dict) and bool(str(cfg.get("base", "")).strip())
+    return not own and not is_private_caller(caller)
+
+
 def unknown_private_callers(token_names) -> list[str]:
     """PRIVATE_CALLERS names that are no loaded token: likely a typo, which
     would leave the app it was meant for public."""
