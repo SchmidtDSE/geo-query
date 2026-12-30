@@ -1,6 +1,7 @@
 """Where a caller's hex tiles live, and who may read them (#583).
 
-The public store is the deployment's TILE_BUCKET_BASE, served at
+The public store is the deployment's TILE_BUCKET_BASE (or PUBLIC_TILE_BASE,
+see the end), served at
 /tiles/hex/<hash>/... to anyone the deployment admits. Nothing about it changes
 here.
 
@@ -36,6 +37,12 @@ connections that never run caller SQL, including the one that serves public
 tiles. A caller with grants and no TILE_STORES entry then gets a prefix of that
 bucket, <TILE_BUCKET_BASE>/private/<caller>/, served only to its token, so no
 app needs a bucket or key of its own.
+
+Public tiles outside the private bucket (#685). PUBLIC_TILE_BASE moves only the
+public store, for example to s3://public-output: public tiles are then written
+anonymously with no key, while owner prefixes, the query cache, uploads and
+private exports stay in TILE_BUCKET_BASE. Anyone may be able to write there, so
+the tilesets are signed and checked before use (tiles/integrity.py).
 """
 import json
 import os
@@ -167,7 +174,28 @@ def _prefixes_allowed() -> bool:
     return tile_bucket_problem() is None
 
 
+def public_tile_base() -> str:
+    """Where public tiles go: PUBLIC_TILE_BASE, or else TILE_BUCKET_BASE."""
+    return os.environ.get("PUBLIC_TILE_BASE", "").strip().rstrip("/") or _bucket_base()
+
+
 def public_store() -> TileStore:
+    if public_tile_base() != _bucket_base():
+        return TileStore(namespace=PUBLIC_NAMESPACE, base=public_tile_base(),
+                         url_base=_public_base_url())
+    return bucket_store()
+
+
+def keyed(store: TileStore) -> bool:
+    """True when `store` is written with a key of the server's (an isolated
+    store, or TILE_BUCKET_BASE with TILE_WRITE_KEY_ID set). Otherwise it is
+    written anonymously, so others may be able to write there too."""
+    return store.isolated or (bool(os.environ.get("TILE_WRITE_KEY_ID", "").strip())
+                              and store.base == _bucket_base())
+
+
+def bucket_store() -> TileStore:
+    """TILE_BUCKET_BASE itself, with its key when it is a private bucket."""
     if tile_bucket_private():
         return TileStore(namespace=PUBLIC_NAMESPACE, base=_bucket_base(),
                          url_base=_public_base_url(), secret=_bucket_key(), isolated=True)

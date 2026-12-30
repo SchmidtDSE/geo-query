@@ -44,6 +44,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import quote
 
 
 def sql_quote(value: str) -> str:
@@ -86,6 +87,19 @@ def default_s3_secret_sql(name: str = "s3") -> str:
         f"ENDPOINT '{sql_quote(endpoint)}', URL_STYLE '{sql_quote(url_style)}', "
         f"USE_SSL '{sql_quote(use_ssl)}')"
     )
+
+
+def default_object_url(uri: str) -> str:
+    """The http(s) URL of an s3:// object on the default backend, for a plain
+    anonymous request. Follows the same settings as default_s3_secret_sql()."""
+    bucket, _, key = uri.removeprefix("s3://").partition("/")
+    endpoint = default_endpoint()
+    use_ssl = (os.environ.get("S3_DEFAULT_USE_SSL") or infer_use_ssl(endpoint)).strip().lower()
+    scheme = "http" if use_ssl == "false" else "https"
+    path = quote(key, safe="/")
+    if os.environ.get("S3_DEFAULT_URL_STYLE", "path") == "vhost":
+        return f"{scheme}://{bucket}.{endpoint}/{path}"
+    return f"{scheme}://{endpoint}/{bucket}/{path}"
 
 
 # -------------------------------------------------------------------------

@@ -752,11 +752,11 @@ import time
 from tiles.endpoint import serve_metadata, serve_tile
 from tiles.db import (
     build_tile_connection,
-    split_tile_writes,
     store_marker_connection,
     store_writer_connection,
 )
-from tiles.store import TileStoreError, public_store, store_for_caller, tile_bucket_problem
+from tiles import integrity
+from tiles.store import TileStoreError, keyed, public_store, store_for_caller, tile_bucket_problem
 from tiles.pyramid import (
     MVT_LAYER_NAME,
     _public_base_url,
@@ -767,6 +767,7 @@ from tiles.pyramid import (
     is_class_tileset,
     _DISPLAY_HANDOFF_NOTE,
     _rollup_note,
+    lock_belongs_to_finished_build,
     lock_is_stale,
     read_existing_metadata,
     read_failed,
@@ -779,6 +780,9 @@ from tiles.pyramid import (
 # healthy and then fail every tile request (#598). Refuse to start instead.
 if (_tile_bucket_problem := tile_bucket_problem()):
     raise SystemExit(_tile_bucket_problem)
+if not keyed(public_store()) and not os.environ.get("TILE_NAME_KEY", "").strip():
+    print("⚠️ public hex tiles are written anonymously and TILE_NAME_KEY is not set: "
+          "their metadata is unsigned, so a changed tileset may go unnoticed", file=sys.stderr)
 if (_upload_problem := uploads.problem()):
     raise SystemExit(_upload_problem)
 
@@ -896,13 +900,13 @@ def _submit_build(plan: dict, store, grantee: str = "") -> concurrent.futures.Fu
 
         def _do_build():
             # build_con runs the caller's SQL. With a tile write key configured
-            # (split_tile_writes) it holds read credentials only, and writer_con,
+            # (tiles.store.keyed) it holds read credentials only, and writer_con,
             # which never runs caller SQL, writes the pyramid and its markers.
             # An isolated store is always split: its key never meets caller SQL.
             build_con = build_tile_connection(threads=_BUILD_THREADS, grantee=grantee)
             writer_con = (
                 store_writer_connection(store, threads=_BUILD_THREADS)
-                if store.isolated or split_tile_writes() else None
+                if keyed(store) else None
             )
             print(f"[tile-build] hash={h} START pod={_POD_ID} threads={_BUILD_THREADS}"
                   f" split_writes={writer_con is not None}",
@@ -1057,7 +1061,7 @@ def register_hex_tiles(
             con=read_con, sql=sql, agg=agg,
             finest_res=finest_res, min_res=min_res, zoom_offset=zoom_offset,
             store=store,
-            meta_con=store_marker_connection(store).cursor() if store.isolated else None,
+            meta_con=store_marker_connection(store).cursor(),
         )
         if plan["cached"] is not None:
             result = cached_result_dict(plan, plan["cached"])
@@ -1077,7 +1081,8 @@ def register_hex_tiles(
             }
 
         existing_lock = read_lock(marker_con, plan["output_uri"])
-        if existing_lock is not None and not lock_is_stale(existing_lock):
+        if (existing_lock is not None and not lock_is_stale(existing_lock)
+                and not lock_belongs_to_finished_build(existing_lock, plan["replaces_built_at"])):
             # Another pod owns this build. Don't submit a duplicate.
             return {
                 "hash": plan["hash"],
@@ -1087,7 +1092,7 @@ def register_hex_tiles(
             }
 
         try:
-            if store.isolated or split_tile_writes():
+            if keyed(store):
                 # read_con runs caller SQL and holds no write key; a short-lived
                 # writer connection takes the lock.
                 lock_con = store_writer_connection(store, threads=1)
@@ -1235,8 +1240,14 @@ def _status_check_once(hash: str, con=None, store=None):
     base = {"hash": hash, "tile_url_template": paths["tile_url_template"]}
 
     cached = read_existing_metadata(con, paths["output_uri"])
+    lost_built_at = None
     if cached is not None and "bounds" in cached and "feature_count_finest" in cached:
-        return ("done", _done_response(base, cached))
+        # One from before files were recorded stays "done": it still serves.
+        if "files" not in cached or integrity.tileset_intact(con, store, paths["output_uri"], cached):
+            return ("done", _done_response(base, cached))
+        # Built, but its files are gone or changed (#680, #685). Unless a
+        # rebuild is under way this answers "unknown".
+        lost_built_at = cached.get("built_at", 0)
 
     failed = read_failed(con, paths["output_uri"])
     if failed is not None:
@@ -1246,11 +1257,14 @@ def _status_check_once(hash: str, con=None, store=None):
         job = _jobs.get(hash)
     if job is not None and job.get("output_uri", paths["output_uri"]) != paths["output_uri"]:
         job = None  # another store's build: not this caller's to see
+    if job is not None and lost_built_at is not None and job["started_at"] <= lost_built_at:
+        job = None  # the build whose files were lost, not a rebuild
 
     if job is None:
         # No local job — another pod may own this build. Consult lock.json.
         lock = read_lock(con, paths["output_uri"])
-        if lock_is_stale(lock, max_age=_STATUS_LOCK_GRACE_SECONDS):
+        if (lock_is_stale(lock, max_age=_STATUS_LOCK_GRACE_SECONDS)
+                or lock_belongs_to_finished_build(lock, lost_built_at)):
             return ("unknown", {**base, "status": "unknown"})
         if lock_is_stale(lock):
             print(f"[tile-status] hash={hash} lock heartbeat "

@@ -17,7 +17,8 @@ import duckdb
 
 from dbconfig import first_row
 
-from tiles.store import _public_base_url, public_store  # noqa: F401 (server.py imports _public_base_url from here)
+from tiles import integrity
+from tiles.store import _public_base_url, keyed, public_store, public_tile_base  # noqa: F401 (server.py imports _public_base_url from here)
 from tiles.tile_math import content_hash
 
 # DuckDB's ST_AsMVT emits a single layer named "layer" (see probe in
@@ -303,8 +304,9 @@ def _mutable_buckets() -> list[str]:
 
 def mutable_source_paths(sql: str) -> list[str]:
     """String literals in *sql* that name a path in a mutable bucket, as
-    s3://<bucket>/..., http(s)://<host>/<bucket>/..., or under TILE_BUCKET_BASE."""
-    prefixes = [re.escape(_bucket_base() + "/")]
+    s3://<bucket>/..., http(s)://<host>/<bucket>/..., or under
+    TILE_BUCKET_BASE or PUBLIC_TILE_BASE."""
+    prefixes = [re.escape(b + "/") for b in {_bucket_base(), public_tile_base()}]
     for b in _mutable_buckets():
         prefixes += [rf"s3://{re.escape(b)}/", rf"https?://[^/']+/{re.escape(b)}/"]
     pattern = re.compile("^(?:" + "|".join(prefixes) + ")")
@@ -567,25 +569,26 @@ def _read_existing_metadata(con: duckdb.DuckDBPyConnection, output_uri: str):
 
 
 def _read_json_marker(con: duckdb.DuckDBPyConnection, uri: str):
-    """Return parsed JSON dict at uri, or None if absent/unreadable.
+    """Return parsed JSON dict at uri, or None if absent, unreadable or, where
+    markers are signed (tiles/integrity.py), not signed by this deployment.
     Mirrors _read_existing_metadata's local-vs-remote handling."""
     try:
         if not uri.startswith("s3://") and not uri.startswith("http"):
             if not os.path.exists(uri):
                 return None
             with open(uri, "r") as f:
-                return json.loads(f.read().strip())
+                return integrity.verified_payload(uri, json.loads(f.read().strip()))
         row = first_row(con.sql(f"SELECT content FROM read_text('{uri}')"))
         if row is None:
             return None
-        return json.loads(row[0])
+        return integrity.verified_payload(uri, json.loads(row[0]))
     except Exception:
         return None
 
 
 def _write_json_marker(con: duckdb.DuckDBPyConnection, uri: str, payload: dict) -> None:
-    """Write payload as a single-row CSV-as-JSON file at uri. Uses the
-    same COPY pattern as the existing metadata.json write. For local-fs
+    """Write payload as a single-row CSV-as-JSON file at uri, signed where
+    markers are signed (tiles/integrity.py). For local-fs
     paths, ensures the parent dir exists (DuckDB COPY does not auto-mkdir,
     and these markers may fire before build_hex_tiles' own makedirs)."""
     if not uri.startswith("s3://") and not uri.startswith("http"):
@@ -593,7 +596,7 @@ def _write_json_marker(con: duckdb.DuckDBPyConnection, uri: str, payload: dict) 
         if parent:
             os.makedirs(parent, exist_ok=True)
     sql = (
-        f"COPY (SELECT '{_json_dumps_escaped(payload)}' AS j) "
+        f"COPY (SELECT '{_json_dumps_escaped(integrity.sign(uri, payload))}' AS j) "
         f"TO '{uri}' (FORMAT CSV, HEADER false, QUOTE '')"
     )
     con.sql(sql)
@@ -772,11 +775,19 @@ def prepare_hex_tiles(
     cached = _read_existing_metadata(meta_con or con, output_uri)
     if cached is not None and not ("bounds" in cached and "feature_count_finest" in cached):
         cached = None  # metadata.json is malformed — treat as miss, will rebuild.
+    replaces_built_at = None
+    if cached is not None and not integrity.tileset_intact(
+            meta_con or con, store, output_uri, cached):
+        # Its files expired or were changed (#680, #685): build it again.
+        print(f"[tile-build] hash={h} files missing or changed; rebuilding", file=sys.stderr)
+        replaces_built_at = cached.get("built_at", 0)
+        cached = None
 
     return {
         "hash": h,
         "output_uri": output_uri,
         "tile_url_template": paths["tile_url_template"],
+        "store_keyed": keyed(store),
         "sql": sql,
         "agg": agg,
         "finest_res": finest_res,
@@ -785,12 +796,43 @@ def prepare_hex_tiles(
         "h3_column": h3_column,
         "value_columns": value_columns,
         "cached": cached,
+        # Set when a finished tileset is being replaced: a lock that started
+        # before this time belongs to that build, not to one now running.
+        "replaces_built_at": replaces_built_at,
     }
 
 
-def _stream_phase_1(con, writer_con, phase_1: str, output_uri: str) -> None:
+def lock_belongs_to_finished_build(lock: dict | None, built_at) -> bool:
+    """True when `lock` was taken by the build that finished at `built_at`."""
+    if lock is None or built_at is None:
+        return False
+    started = lock.get("started_at")
+    return isinstance(started, (int, float)) and started <= built_at
+
+
+# Added to every pyramid COPY. The files are then read by the names DuckDB
+# reports, so the bucket never has to allow listing, and each build's names are
+# its own, so a rebuild never mixes with files an earlier build left behind.
+_COPY_TAIL = "OVERWRITE_OR_IGNORE)"
+_COPY_TAIL_NAMED = "OVERWRITE_OR_IGNORE, FILENAME_PATTERN 'data_{uuid}', RETURN_FILES true)"
+
+
+def _named_copy(con, stmt: str) -> list[str]:
+    """Run one pyramid COPY and return the files it wrote."""
+    assert stmt.endswith(_COPY_TAIL), "unexpected pyramid statement shape"
+    rows = con.execute(stmt[:-len(_COPY_TAIL)] + _COPY_TAIL_NAMED).fetchall()
+    return list(rows[0][1] or []) if rows else []
+
+
+def file_list_sql(uris: list[str]) -> str:
+    """`uris` as a DuckDB list literal, for read_parquet()."""
+    return "[" + ", ".join("'" + u.replace("'", "''") + "'" for u in uris) + "]"
+
+
+def _stream_phase_1(con, writer_con, phase_1: str, output_uri: str) -> list[str]:
     """Run phase 1 across two connections: `con` runs the caller's SQL and
     aggregates it, and `writer_con` writes the result to `output_uri`.
+    Returns the files written.
 
     The aggregate streams between them as Arrow record batches, so caller SQL
     never runs on the connection holding the tile write key, and nothing is
@@ -807,7 +849,8 @@ def _stream_phase_1(con, writer_con, phase_1: str, output_uri: str) -> None:
     view = "__pyramid_phase_1"
     writer_con.register(view, reader)
     try:
-        writer_con.sql(f"COPY (SELECT * FROM {view}) TO '{output_uri}' {copy_options}")
+        return _named_copy(
+            writer_con, f"COPY (SELECT * FROM {view}) TO '{output_uri}' {copy_options}")
     finally:
         writer_con.unregister(view)
         reader.close()
@@ -824,16 +867,15 @@ _PHASE_1_BATCH_ROWS = 1_000_000
 _MODE_CLASS_CAP = 50
 
 
-def _mode_value_stats(con, output_uri: str, col: str, stat_levels, finest_res: int) -> dict:
+def _mode_value_stats(con, level_files: dict, col: str, stat_levels, finest_res: int) -> dict:
     """value_stats for a MODE tileset: the classes at the finest level with the
     number of finest cells each holds, most common first, capped at
     _MODE_CLASS_CAP; and per level, the number of classes and the most common."""
     qc = _ident(col)
 
     def counts(res):
-        uri = f"{output_uri}res={res}/**/*.parquet"
         return con.sql(
-            f"SELECT {qc} AS v, COUNT(*) AS n FROM read_parquet('{uri}') "
+            f"SELECT {qc} AS v, COUNT(*) AS n FROM read_parquet({file_list_sql(level_files[res])}) "
             f"WHERE {qc} IS NOT NULL GROUP BY 1 ORDER BY n DESC, v ASC"
         ).fetchall()
 
@@ -919,21 +961,24 @@ def build_hex_tiles(
     # Phase 1 always: materialize the finest resolution (the pyramid's base level).
     s0 = time.perf_counter()
     if writer_con is not None:
-        _stream_phase_1(source_con, writer_con, statements[0], output_uri)
+        written = _stream_phase_1(source_con, writer_con, statements[0], output_uri)
     else:
-        con.sql(statements[0])
+        written = _named_copy(con, statements[0])
+    if not written:
+        raise ValueError("the SQL returned no rows, so there are no hexes to draw")
+    level_files = {finest_res: written}
+    mode_counts: list[str] = []
     dt = time.perf_counter() - s0
     copy_seconds += dt
     print(f"[tile-build] hash={h} phase=1 res={finest_res} copy={dt:.1f}s", file=sys.stderr)
 
     bounds_t0 = time.perf_counter()
-    finest_uri = f"{output_uri}res={finest_res}/**/*.parquet"
     bounds_row = first_row(con.sql(
         f"SELECT "
         f"MIN(h3_cell_to_lat(h)) AS s, MAX(h3_cell_to_lat(h)) AS n, "
         f"MIN(h3_cell_to_lng(h)) AS w, MAX(h3_cell_to_lng(h)) AS e, "
         f"COUNT(*) AS ct "
-        f"FROM read_parquet('{finest_uri}')"
+        f"FROM read_parquet({file_list_sql(written)})"
     ))
     w, s, e, n, feature_count = bounds_row[2], bounds_row[0], bounds_row[3], bounds_row[1], bounds_row[4]
     bounds_seconds = time.perf_counter() - bounds_t0
@@ -941,8 +986,18 @@ def build_hex_tiles(
     # Phase 2: build parent resolutions.
     for i, stmt in enumerate(statements[1:], start=1):
         s0 = time.perf_counter()
-        for one in (stmt if isinstance(stmt, tuple) else (stmt,)):
-            con.sql(one)
+        res = finest_res - i
+        above = f"'{output_uri}res={res + 1}/**/*.parquet'"
+        if isinstance(stmt, tuple):  # MODE: per-class counts, then the level
+            counts, level = stmt
+            counts_glob = f"'{output_uri}{MODE_COUNTS_DIR}res={{}}/*.parquet'"
+            counts = counts.replace(above, file_list_sql(level_files[res + 1]))
+            counts = counts.replace(counts_glob.format(res + 1), file_list_sql(mode_counts))
+            mode_counts = _named_copy(con, counts)
+            stmt = level.replace(counts_glob.format(res), file_list_sql(mode_counts))
+        else:
+            stmt = stmt.replace(above, file_list_sql(level_files[res + 1]))
+        level_files[res] = _named_copy(con, stmt)
         dt = time.perf_counter() - s0
         copy_seconds += dt
         print(
@@ -954,17 +1009,15 @@ def build_hex_tiles(
     stat_levels = range(min_res, finest_res + 1)
     value_stats = {}
     if agg.upper() == "MODE":
-        value_stats = _mode_value_stats(con, output_uri, value_columns[0], stat_levels, finest_res)
+        value_stats = _mode_value_stats(con, level_files, value_columns[0], stat_levels, finest_res)
     for col in ([] if agg.upper() == "MODE" else value_columns):
         by_res = {}
         for res in stat_levels:
-            # Recursive glob — h0 hive sub-partitions live under res=N/.
             # MEAN comes free from the same scan as MIN/MAX and drives the
             # log-scale suggestion below (#238).
-            uri = f"{output_uri}res={res}/**/*.parquet"
             row = first_row(con.sql(
                 f'SELECT MIN({_ident(col)}) AS mn, MAX({_ident(col)}) AS mx, AVG({_ident(col)}) AS av '
-                f"FROM read_parquet('{uri}')"
+                f"FROM read_parquet({file_list_sql(level_files[res])})"
             ))
             by_res[str(res)] = {
                 "min": _jsonable(row[0]),
@@ -983,6 +1036,14 @@ def build_hex_tiles(
         file=sys.stderr,
     )
 
+    uris = [u for res in stat_levels for u in level_files[res]]
+    if plan["store_keyed"]:
+        tags = [None] * len(uris)
+    else:
+        tags = integrity.file_tags(uris)
+        if not all(tags):
+            raise RuntimeError("a tile file disappeared while the tileset was being built")
+
     metadata = {
         "finest_res": finest_res,
         "min_res": min_res,
@@ -993,12 +1054,11 @@ def build_hex_tiles(
         "layer_name": MVT_LAYER_NAME,
         "bounds": [w, s, e, n],
         "feature_count_finest": feature_count,
+        "built_at": time.time(),
+        # Every file of the tileset by name, with its ETag in a public store.
+        "files": {u.removeprefix(output_uri): t for u, t in zip(uris, tags)},
     }
-    metadata_sql = (
-        f"COPY (SELECT '{_json_dumps_escaped(metadata)}' AS j) "
-        f"TO '{output_uri}metadata.json' (FORMAT CSV, HEADER false, QUOTE '')"
-    )
-    con.sql(metadata_sql)
+    _write_json_marker(con, f"{output_uri}metadata.json", metadata)
 
     result = {
         "tile_url_template": plan["tile_url_template"],

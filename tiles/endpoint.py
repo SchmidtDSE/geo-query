@@ -8,7 +8,6 @@ Verified DuckDB signatures (from Task 1 probe, commit 0ff46e8):
 - h3_cell_to_boundary_wkt(cell) -> VARCHAR
 - ST_Transform requires always_xy=true (4th arg) for EPSG:4326→EPSG:3857
 """
-import json
 import math
 import os
 import re
@@ -20,9 +19,11 @@ from starlette.responses import JSONResponse, Response
 
 from auth import CALLER_TOKEN
 from dbconfig import first_row
+from tiles import integrity
 from tiles.db import store_marker_connection, store_serve_connection
-from tiles.store import store_for_namespace
-from tiles.pyramid import lock_is_stale, read_failed, read_lock
+from tiles.store import keyed, store_for_namespace
+from tiles.pyramid import (file_list_sql, lock_is_stale, read_existing_metadata, read_failed,
+                           read_lock)
 from tiles.tile_math import (
     h3_edge_padding_deg,
     tile_xyz_to_lnglat_bounds,
@@ -81,47 +82,30 @@ def _tileset_dir(namespace: str, name: str) -> str:
     return f"{store_for_namespace(namespace).base}/hex/{name}"
 
 
-def _read_metadata(con, namespace: str, name: str):
-    """Read the metadata.json sidecar for a tileset using an existing connection.
-
-    Uses the persistent tile_con (already has httpfs loaded) rather than
-    opening a new DuckDB connection per request.
-    Returns None if the sidecar is missing or unreadable.
-    """
-    uri = f"{_tileset_dir(namespace, name)}/metadata.json"
-    try:
-        # Local path shortcut for tests.
-        if not uri.startswith("s3://") and not uri.startswith("http"):
-            with open(uri, "r") as f:
-                return json.loads(f.read().strip())
-        row = first_row(con.cursor().sql(f"SELECT content FROM read_text('{uri}')"))
-        if row is None:
-            return None
-        return json.loads(row[0])
-    except FileNotFoundError:
-        return None
-    except Exception:
-        return None
+# (store base, name) -> metadata, oldest dropped first. A tileset's metadata
+# changes only when it is rebuilt after its files expired or were changed; the
+# check in _tile_files notices that and drops the entry.
+_META_CACHE_MAX = 500
 
 
-def _get_cached_metadata(app_state, con, namespace: str, name: str):
-    """Return metadata for a tileset, caching it on app.state after first read.
-
-    Metadata never changes after registration, so one read per server lifetime
-    is sufficient.
-    """
-    cache_attr = "_tile_meta_cache"
-    cache = getattr(app_state, cache_attr, None)
+def _get_cached_metadata(app_state, store, name: str, refresh: bool = False):
+    """The tileset's verified metadata, or None. Kept on app.state after the
+    first read. Read uncached by DuckDB (marker_connection), since a rebuild
+    rewrites it."""
+    cache = getattr(app_state, "_tile_meta_cache", None)
     if cache is None:
-        cache = {}
-        setattr(app_state, cache_attr, cache)
-    key = f"{namespace}/{name}"
-    if key not in cache:
-        meta = _read_metadata(con, namespace, name)
+        cache = app_state._tile_meta_cache = {}
+    key = (store.base, name)
+    if refresh:
+        cache.pop(key, None)
+    meta = cache.get(key)
+    if meta is None:
+        meta = read_existing_metadata(store_marker_connection(store).cursor(), store.output_uri(name))
         if meta is not None:
+            if len(cache) >= _META_CACHE_MAX:
+                cache.pop(next(iter(cache), None), None)
             cache[key] = meta
-        return meta
-    return cache[key]
+    return meta
 
 
 # How long a client is told to wait before fetching metadata.json again while
@@ -196,9 +180,56 @@ def _boundary_geom_sql(touches_dateline: bool) -> str:
       )"""
 
 
+def _padded_bounds(z: int, x: int, y: int, target_res: int) -> tuple:
+    """(south, north, west, east) of the window cells are selected from."""
+    west, south, east, north = tile_xyz_to_lnglat_bounds(z, x, y)
+    # Widen the cell-selection window by ~one hex circumradius so boundary-
+    # crossing hexes are emitted by every tile they touch (#188). pad_lng grows
+    # with latitude; use the pole-most edge so the wider side covers the tile.
+    pad_lat, pad_lng = h3_edge_padding_deg(target_res, max(abs(north), abs(south)))
+    south_p = south - pad_lat
+    north_p = north + pad_lat
+    west_p = west - pad_lng
+    east_p = east + pad_lng
+    return south_p, north_p, west_p, east_p
+
+
+def _bbox_h0_sql(z: int, south_p: float, north_p: float, west_p: float, east_p: float) -> str:
+    """SQL for the h0 cells a tile may touch (see _build_tile_sql)."""
+    if z <= 2:
+        return "SELECT CAST(UNNEST(h3_get_res0_cells()) AS BIGINT) AS h0"
+    # 8x8 grid → sample spacing ~tile_width/7. At z>=3 tile width <= 45°
+    # while h0 diameter is ~15° (Earth/12 cells), so every overlapping h0
+    # cell receives at least one sample point. Sample the padded bbox so an
+    # edge hex sitting in a neighboring h0 partition isn't pruned away.
+    #
+    # Bounds are CAST to DOUBLE: a sub-1 high-precision float literal (e.g.
+    # 0.2033…, produced when the seam pad shifts an equator/meridian tile
+    # edge off 0.0) is typed by DuckDB as DECIMAL(18,17) — one integer digit
+    # — and the grid subtraction with the opposite bound (>=10°) overflows it,
+    # 500-ing equatorial mid-zoom tiles on global data (#204). Double
+    # arithmetic sidesteps the decimal typing entirely.
+    def _d(v: float) -> str:
+        return f"CAST({v!r} AS DOUBLE)"
+    lat_expr = f"{_d(south_p)} + (i/7.0) * ({_d(north_p)} - {_d(south_p)})"
+    lng_expr = f"{_d(west_p)} + (j/7.0) * ({_d(east_p)} - {_d(west_p)})"
+    return (
+        "SELECT DISTINCT CAST(h3_latlng_to_cell(\n"
+        f"  {lat_expr},\n"
+        f"  {lng_expr},\n"
+        "  0\n"
+        ") AS BIGINT) AS h0\n"
+        "FROM range(8) t1(i), range(8) t2(j)"
+    )
+
+
 def _build_tile_sql(namespace: str, name: str, z: int, x: int, y: int,
-                    target_res: int, finest_res: int) -> str:
+                    target_res: int, finest_res: int,
+                    files: list | None = None) -> str:
     """Produce the SQL that returns a single BLOB row (the MVT for this tile).
+
+    `files` names the tileset files to read (see _tile_files). Without it, for
+    a tileset from before files were recorded, the level is read by a glob.
 
     Strategy:
       1. Compute the tile's lng/lat bbox and web-mercator BOX_2D (Python-side).
@@ -242,41 +273,10 @@ def _build_tile_sql(namespace: str, name: str, z: int, x: int, y: int,
     my_s = _lat_to_merc_y(south)
     my_n = _lat_to_merc_y(north)
 
-    # Widen the cell-selection window by ~one hex circumradius so boundary-
-    # crossing hexes are emitted by every tile they touch (#188). pad_lng grows
-    # with latitude; use the pole-most edge so the wider side covers the tile.
-    pad_lat, pad_lng = h3_edge_padding_deg(target_res, max(abs(north), abs(south)))
-    south_p = south - pad_lat
-    north_p = north + pad_lat
-    west_p = west - pad_lng
-    east_p = east + pad_lng
-
-    if z <= 2:
-        bbox_h0_sql = "SELECT CAST(UNNEST(h3_get_res0_cells()) AS BIGINT) AS h0"
-    else:
-        # 8x8 grid → sample spacing ~tile_width/7. At z>=3 tile width <= 45°
-        # while h0 diameter is ~15° (Earth/12 cells), so every overlapping h0
-        # cell receives at least one sample point. Sample the padded bbox so an
-        # edge hex sitting in a neighboring h0 partition isn't pruned away.
-        #
-        # Bounds are CAST to DOUBLE: a sub-1 high-precision float literal (e.g.
-        # 0.2033…, produced when the seam pad shifts an equator/meridian tile
-        # edge off 0.0) is typed by DuckDB as DECIMAL(18,17) — one integer digit
-        # — and the grid subtraction with the opposite bound (>=10°) overflows it,
-        # 500-ing equatorial mid-zoom tiles on global data (#204). Double
-        # arithmetic sidesteps the decimal typing entirely.
-        def _d(v: float) -> str:
-            return f"CAST({v!r} AS DOUBLE)"
-        lat_expr = f"{_d(south_p)} + (i/7.0) * ({_d(north_p)} - {_d(south_p)})"
-        lng_expr = f"{_d(west_p)} + (j/7.0) * ({_d(east_p)} - {_d(west_p)})"
-        bbox_h0_sql = (
-            "SELECT DISTINCT CAST(h3_latlng_to_cell(\n"
-            f"  {lat_expr},\n"
-            f"  {lng_expr},\n"
-            "  0\n"
-            ") AS BIGINT) AS h0\n"
-            "FROM range(8) t1(i), range(8) t2(j)"
-        )
+    south_p, north_p, west_p, east_p = _padded_bounds(z, x, y, target_res)
+    bbox_h0_sql = _bbox_h0_sql(z, south_p, north_p, west_p, east_p)
+    source = (file_list_sql([f"{tileset}/{f}" for f in files]) if files is not None
+              else f"'{tileset}/res={target_res}/**/*.parquet'")
 
     return f"""
         WITH bbox_h0 AS (
@@ -284,7 +284,7 @@ def _build_tile_sql(namespace: str, name: str, z: int, x: int, y: int,
         ),
         src AS (
           SELECT p.* FROM read_parquet(
-            '{tileset}/res={target_res}/**/*.parquet',
+            {source},
             hive_partitioning=true
           ) p
           SEMI JOIN bbox_h0 USING (h0)
@@ -324,6 +324,65 @@ def _run_tile_query(con, sql: str) -> bytes:
     return bytes(row[0])
 
 
+_H0_PARTITION = re.compile(r"/h0=(\d+)/")
+
+
+def _tile_files(con, meta: dict, z: int, x: int, y: int, target_res: int) -> list:
+    """The tileset files one tile reads: the level's files, and on a level
+    partitioned by h0 only those for the h0 cells the tile may touch."""
+    level = [f for f in meta["files"] if f.startswith(f"res={target_res}/")]
+    if z <= 2 or not any(_H0_PARTITION.search(f) for f in level):
+        return level
+    bounds = _padded_bounds(z, x, y, target_res)
+    h0s = {str(r[0]) for r in con.cursor().sql(_bbox_h0_sql(z, *bounds)).fetchall()}
+    return [f for f in level if (m := _H0_PARTITION.search(f)) is None or m.group(1) in h0s]
+
+
+def _plan_tile(app_state, con, store, namespace: str, name: str, z: int, x: int, y: int):
+    """(sql, target_res) for one tile. (None, None) when there is no such
+    tileset or its files are gone or changed; (None, res) when the tile is
+    empty. Raises StorageUnavailable when the files could not be checked."""
+    for refresh in (False, True):
+        meta = _get_cached_metadata(app_state, store, name, refresh=refresh)
+        if meta is None:
+            return None, None
+        target_res = _target_res(meta, z)
+        if not meta.get("files"):
+            # Built before files were recorded. Read by a glob, which is only
+            # safe where nobody else can write.
+            if not keyed(store):
+                return None, None
+            return _build_tile_sql(namespace, name, z, x, y, target_res, meta["finest_res"]), target_res
+        files = _tile_files(con, meta, z, x, y, target_res)
+        if not files:
+            return None, target_res
+        if integrity.files_servable(store, store.output_uri(name), {f: meta["files"][f] for f in files}):
+            return _build_tile_sql(namespace, name, z, x, y, target_res, meta["finest_res"],
+                                   files=files), target_res
+        # Perhaps another replica rebuilt the tileset: read its metadata again.
+    print(f"[tile-serve] {namespace}/{name} files missing or changed; not served", file=sys.stderr)
+    return None, None
+
+
+def _target_res(meta: dict, z: int) -> int:
+    # Adaptive zoom->res (#188): bounds + feature_count_finest let the mapping
+    # pick the finest res that keeps each tile within the cell budget, so bounded
+    # data (CA) shows finer hexes at mid-zoom than global data does. Both fields
+    # are present in all post-#178 metadata; .get keeps pre-#178 tilesets on the
+    # legacy linear mapping. Budget is ops-tunable via TILE_TARGET_CELLS_PER_TILE.
+    return zoom_to_h3_res(
+        z,
+        min_res=meta["min_res"],
+        finest_res=meta["finest_res"],
+        zoom_offset=meta["zoom_offset"],
+        feature_count_finest=meta.get("feature_count_finest"),
+        bounds=meta.get("bounds"),
+        target_cells_per_tile=int(
+            os.environ.get("TILE_TARGET_CELLS_PER_TILE", "4000")
+        ),
+    )
+
+
 def _serve_connection(request: Request, store):
     """The shared tile connection, or an isolated store's own (#583, #594)."""
     if store.isolated:
@@ -353,9 +412,8 @@ async def serve_metadata(request: Request) -> Response:
     if store is None:
         return Response(status_code=404)
 
-    con = _serve_connection(request, store)
     meta = await anyio.to_thread.run_sync(
-        _get_cached_metadata, request.app.state, con, namespace, name
+        _get_cached_metadata, request.app.state, store, name
     )
     if meta is None:
         # A build still running answers 202 rather than 404, so a client
@@ -374,7 +432,9 @@ async def serve_metadata(request: Request) -> Response:
                 "Retry-After": str(BUILDING_RETRY_AFTER_SECONDS),
             },
         )
-    return JSONResponse(meta, headers={"Cache-Control": _cache_control(store)})
+    # The file list and build time are the server's own bookkeeping.
+    public = {k: v for k, v in meta.items() if k not in ("files", "built_at")}
+    return JSONResponse(public, headers={"Cache-Control": _cache_control(store)})
 
 
 async def serve_tile(request: Request) -> Response:
@@ -390,33 +450,16 @@ async def serve_tile(request: Request) -> Response:
         return Response(status_code=404)
 
     con = _serve_connection(request, store)
-
-    meta = await anyio.to_thread.run_sync(
-        _get_cached_metadata, request.app.state, con, namespace, name
-    )
-    if meta is None:
+    try:
+        sql, target_res = await anyio.to_thread.run_sync(
+            _plan_tile, request.app.state, con, store, namespace, name, z, x, y)
+    except integrity.StorageUnavailable as e:
+        print(f"Tile {z}/{x}/{y} not checked: {e}", file=sys.stderr)
+        return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "5"})
+    if target_res is None:
         return Response(status_code=404)
-    finest_res = meta["finest_res"]
-    min_res = meta["min_res"]
-    zoom_offset = meta["zoom_offset"]
-    # Adaptive zoom->res (#188): bounds + feature_count_finest let the mapping
-    # pick the finest res that keeps each tile within the cell budget, so bounded
-    # data (CA) shows finer hexes at mid-zoom than global data does. Both fields
-    # are present in all post-#178 metadata; .get keeps pre-#178 tilesets on the
-    # legacy linear mapping. Budget is ops-tunable via TILE_TARGET_CELLS_PER_TILE.
-    target_res = zoom_to_h3_res(
-        z,
-        min_res=min_res,
-        finest_res=finest_res,
-        zoom_offset=zoom_offset,
-        feature_count_finest=meta.get("feature_count_finest"),
-        bounds=meta.get("bounds"),
-        target_cells_per_tile=int(
-            os.environ.get("TILE_TARGET_CELLS_PER_TILE", "4000")
-        ),
-    )
-
-    sql = _build_tile_sql(namespace, name, z, x, y, target_res, finest_res)
+    if sql is None:
+        return Response(status_code=204, headers={"Cache-Control": _cache_control(store)})
     t0 = time.perf_counter()
     try:
         mvt_bytes = await anyio.to_thread.run_sync(_run_tile_query, con, sql)
