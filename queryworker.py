@@ -81,6 +81,17 @@ WORKER_CRASHED_MESSAGE = (
 CANCELLED_MESSAGE = "Query cancelled: the client stopped waiting for it."
 
 
+def outcome_label(result: str) -> str:
+    """The outcome word for the server's per-query log line."""
+    if result.startswith(TIME_LIMIT_MESSAGE[:40]):
+        return "time-limit"
+    if result.startswith(CANCELLED_MESSAGE):
+        return "cancelled"
+    if result.startswith(MEMORY_KILLED_MESSAGE[:40]):
+        return "memory-killed"
+    return "error" if result.startswith("SQL Error") else "ok"
+
+
 # ---------------------------------------------------------------------------
 # Connection setup and result rendering (shared by both paths)
 # ---------------------------------------------------------------------------

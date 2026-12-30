@@ -15,7 +15,9 @@ from queryworker import (
     CANCELLED_MESSAGE,
     MEMORY_KILLED_MESSAGE,
     WarmWorker,
+    WORKER_CRASHED_MESSAGE,
     isolated_db,
+    outcome_label,
     render_result,
 )
 from queryworker import TIME_LIMIT_MESSAGE
@@ -63,6 +65,15 @@ def _has_spill_files(root) -> bool:
         except (FileNotFoundError, NotADirectoryError):
             pass  # removed while we looked
     return False
+
+
+def test_outcome_label_names_each_way_a_query_ends():
+    assert outcome_label("n\n1") == "ok"
+    assert outcome_label("SQL Error: Binder Error") == "error"
+    assert outcome_label(WORKER_CRASHED_MESSAGE.format(code=-11)) == "error"
+    assert outcome_label(TIME_LIMIT_MESSAGE.format(limit=600)) == "time-limit"
+    assert outcome_label(CANCELLED_MESSAGE) == "cancelled"
+    assert outcome_label(MEMORY_KILLED_MESSAGE) == "memory-killed"
 
 
 class TestSharedSetup:

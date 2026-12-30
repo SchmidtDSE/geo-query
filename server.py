@@ -291,7 +291,7 @@ import dataterms
 import exports
 # Connection setup and rendering live in queryworker, shared with the worker
 # processes (#551). redact_credentials is re-exported for callers of this module.
-from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, redact_credentials, render_result  # noqa: F401
+from queryworker import TIME_LIMIT_MESSAGE, WarmWorker, error_text, isolated_db, outcome_label, redact_credentials, render_result  # noqa: F401
 from dbconfig import (
     duckdb_max_temp_directory_size,
     duckdb_memory_limit,
@@ -496,9 +496,7 @@ async def _query_tool(
         started = time.monotonic()
         result = query(sql_query, s3_key, s3_secret, s3_endpoint, s3_scope,
                        s3_region, s3_url_style, stop=stop)
-        outcome = "error" if result.startswith("SQL Error") else "ok"
-        if result.startswith(TIME_LIMIT_MESSAGE[:40]):
-            outcome = "time-limit"
+        outcome = outcome_label(result)
         # One line per query: server-side time and time spent waiting for a
         # slot, which clients cannot see apart from network time (#519).
         print(f"⏱️ Query done [{CALLER.get()}] {outcome} in {time.monotonic() - started:.1f}s "
@@ -646,7 +644,7 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
         return f"SQL Error: {terms['terms']}"
     copy_sql = f"COPY (\n{sql}\n) TO '{_export_base()}/{name}' ({options})"
     result = query(copy_sql, stop=stop, allow_writes=True)
-    if result.startswith("SQL Error") or result.startswith(TIME_LIMIT_MESSAGE[:40]):
+    if outcome_label(result) != "ok":
         return result
     count = _export_count(result)
     print(f"📦 Export [{CALLER.get()}] {fmt} {count} {name}", file=sys.stderr)
@@ -668,7 +666,7 @@ def _export_private(sql, store, caller, name, fmt, options, stop) -> str:
         local = os.path.join(workdir, "data.parquet")
         result = query(f"COPY (\n{sql}\n) TO '{local}' (FORMAT PARQUET)",
                        stop=stop, allow_writes=True, write_dir=workdir)
-        if result.startswith("SQL Error") or result.startswith(TIME_LIMIT_MESSAGE[:40]):
+        if outcome_label(result) != "ok":
             return result
         if not os.path.exists(local):
             return "SQL Error: the export produced no file."

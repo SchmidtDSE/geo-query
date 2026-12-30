@@ -1685,6 +1685,14 @@ class TestExportResults:
         monkeypatch.setattr(server, "granted_credentials", lambda caller: ("k",))
         assert "export_results" not in names("private-app")
 
+    def test_a_stopped_export_returns_no_link(self, isolated_jobs, monkeypatch):
+        import server
+        from queryworker import CANCELLED_MESSAGE, MEMORY_KILLED_MESSAGE
+        monkeypatch.setattr(server.dataterms, "check", lambda sql: {"allowed": True})
+        for stopped in (CANCELLED_MESSAGE, MEMORY_KILLED_MESSAGE):
+            self._capture(monkeypatch, result=stopped)
+            assert server.export_results("SELECT 1 AS a") == stopped
+
     def test_refuses_rows_of_a_no_download_dataset(self, isolated_jobs, monkeypatch):
         import server
         seen = self._capture(monkeypatch)
