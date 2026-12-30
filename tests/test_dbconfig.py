@@ -14,6 +14,7 @@ from dbconfig import (
     duckdb_max_temp_directory_size,
     duckdb_memory_limit,
     memory_limit_sql,
+    query_memory_limit,
     query_threads,
     spill_sql,
 )
@@ -89,6 +90,43 @@ class TestDuckdbMemoryLimit:
     def test_zero_pod_limit_returns_none(self, monkeypatch):
         monkeypatch.setenv("POD_MEMORY_LIMIT", "0")
         assert duckdb_memory_limit() is None
+
+
+def _meminfo(tmp_path, available_gib):
+    p = tmp_path / "meminfo"
+    p.write_text(f"MemTotal: {200 * 2**20} kB\nMemAvailable: {int(available_gib * 2**20)} kB\n")
+    return str(p)
+
+
+class TestNodeMemoryCap:
+    def test_low_node_memory_caps_the_pod_budget(self, monkeypatch, tmp_path):
+        # 160Gi pod → 128 GiB budget; 60 GiB free on the node → half of it.
+        monkeypatch.setenv("POD_MEMORY_LIMIT", "160Gi")
+        assert query_memory_limit(_meminfo(tmp_path, 60)) == f"{30 * 1024}MiB"
+        assert memory_limit_sql(_meminfo(tmp_path, 60)) == f"SET memory_limit='{30 * 1024}MiB'"
+
+    def test_ample_node_memory_keeps_the_pod_budget(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("POD_MEMORY_LIMIT", "16Gi")
+        assert query_memory_limit(_meminfo(tmp_path, 100)) == duckdb_memory_limit()
+
+    def test_cap_never_goes_below_the_floor(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("POD_MEMORY_LIMIT", "160Gi")
+        assert query_memory_limit(_meminfo(tmp_path, 0.5)) == "1024MiB"
+
+    def test_share_is_configurable_and_zero_turns_it_off(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("POD_MEMORY_LIMIT", "160Gi")
+        monkeypatch.setenv("QUERY_NODE_MEMORY_SHARE", "0.25")
+        assert query_memory_limit(_meminfo(tmp_path, 80)) == f"{20 * 1024}MiB"
+        monkeypatch.setenv("QUERY_NODE_MEMORY_SHARE", "0")
+        assert query_memory_limit(_meminfo(tmp_path, 80)) == duckdb_memory_limit()
+
+    def test_explicit_override_is_not_capped(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DUCKDB_MEMORY_LIMIT", "120GB")
+        assert query_memory_limit(_meminfo(tmp_path, 10)) == "120GB"
+
+    def test_unreadable_meminfo_keeps_the_pod_budget(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("POD_MEMORY_LIMIT", "160Gi")
+        assert query_memory_limit(str(tmp_path / "missing")) == duckdb_memory_limit()
 
 
 class TestConnectConfig:

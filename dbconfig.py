@@ -22,6 +22,17 @@ from s3config import sql_quote
 # (#270).
 _MEMORY_LIMIT_FRACTION = 0.8
 
+# Share of the node's MemAvailable, read when a query starts, that the query may
+# use. The pod limit (160Gi) is larger than some nodes' RAM, and NRP nodes keep
+# no reserved memory, so a query held only to 80% of the pod limit took two
+# nodes down on 2026-12-30 (suncave-3, unseenu). Half, not all: another query on
+# the same node may have started but not grown yet, and DuckDB does not count
+# every allocation against memory_limit. QUERY_NODE_MEMORY_SHARE overrides it.
+_NODE_MEMORY_SHARE = 0.5
+
+# Never cap below this: a query with less would fail outright instead of spilling.
+_NODE_CAP_FLOOR = 1 * 2**30
+
 # Fraction of the container's ephemeral-storage *limit* one DuckDB instance may
 # spill before its query fails with DuckDB's own "max_temp_directory_size"
 # error. Unset, DuckDB defaults to 90% of the *node's* free disk — it cannot see
@@ -156,13 +167,58 @@ def duckdb_max_temp_directory_size() -> str | None:
                                   "max_temp_directory_size")
 
 
-def memory_limit_sql() -> str:
+def _node_available(meminfo: str) -> int | None:
+    """MemAvailable for the whole node, in bytes, or None if unreadable."""
+    try:
+        with open(meminfo) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def node_memory_share() -> float:
+    """QUERY_NODE_MEMORY_SHARE, default 0.5. 0 turns the node cap off."""
+    raw = os.environ.get("QUERY_NODE_MEMORY_SHARE", "").strip()
+    try:
+        value = float(raw) if raw else _NODE_MEMORY_SHARE
+    except ValueError:
+        print(f"⚠️ QUERY_NODE_MEMORY_SHARE ignored ({raw!r}); using {_NODE_MEMORY_SHARE}",
+              file=sys.stderr)
+        value = _NODE_MEMORY_SHARE
+    return min(max(value, 0.0), 1.0)
+
+
+def query_memory_limit(meminfo: str = "/proc/meminfo") -> str | None:
+    """The memory_limit for a connection opened now: the pod budget from
+    duckdb_memory_limit(), capped at a share of the node's available memory.
+
+    An explicit DUCKDB_MEMORY_LIMIT is the operator's choice and is not capped.
+    """
+    if os.environ.get("DUCKDB_MEMORY_LIMIT", "").strip():
+        return duckdb_memory_limit()
+    pod = duckdb_memory_limit()
+    share = node_memory_share()
+    if not pod or share <= 0:
+        return pod
+    available = _node_available(meminfo)
+    if available is None:
+        return pod
+    cap_mib = max(int(available * share), _NODE_CAP_FLOOR) // (1024 * 1024)
+    pod_mib = _parse_bytes(pod) // (1024 * 1024)
+    return f"{cap_mib}MiB" if cap_mib < pod_mib else pod
+
+
+def memory_limit_sql(meminfo: str = "/proc/meminfo") -> str:
     """`SET memory_limit=...` for one connection, or '' when unconfigured (caller skips).
 
     Run on every DuckDB connection (query and tiles) so the spill-not-OOM
-    protection is identical on both paths.
+    protection is identical on both paths, and again when a prepared worker
+    takes a query, since the node's free memory may have changed since.
     """
-    value = duckdb_memory_limit()
+    value = query_memory_limit(meminfo)
     return f"SET memory_limit='{sql_quote(value)}'" if value else ""
 
 
