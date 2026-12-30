@@ -71,6 +71,9 @@ spec:
         # (mcp-egress-networkpolicy.yaml) allows port 80 for it.
         - name: MCP_PUBLIC_BASE_URL
           value: "https://dev-duckdb-mcp.nrp-nautilus.io"
+        # COPY in `query` is refused: models save files with export_results (#388).
+        - name: QUERY_WRITES
+          value: "refuse"
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. One
         # token per app namespace, from the duckdb-mcp-tokens Secret mounted
