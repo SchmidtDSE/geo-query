@@ -1632,17 +1632,6 @@ class TestExportResults:
         assert client.get("/exports/app/..%2Fx-0123456789abcdef.csv",
                           headers={"x-caller": "app"}).status_code == 404
 
-    def test_private_export_skips_download_terms(self, isolated_jobs, monkeypatch, tmp_path):
-        import server
-        self._private_store(monkeypatch, tmp_path)
-        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
-            "allowed": False, "dataset": "x", "terms": "terms do not allow downloads"})
-        token = server.CALLER_TOKEN.set("app")
-        try:
-            assert server.export_results("SELECT 1 AS a").startswith("Saved 1 rows as CSV")
-        finally:
-            server.CALLER_TOKEN.reset(token)
-
     def test_private_caller_with_a_store_sees_the_tool(self, isolated_jobs, monkeypatch, tmp_path):
         import anyio, server
         from mcp.types import ListToolsRequest
@@ -1688,32 +1677,9 @@ class TestExportResults:
     def test_a_stopped_export_returns_no_link(self, isolated_jobs, monkeypatch):
         import server
         from queryworker import CANCELLED_MESSAGE, MEMORY_KILLED_MESSAGE
-        monkeypatch.setattr(server.dataterms, "check", lambda sql: {"allowed": True})
         for stopped in (CANCELLED_MESSAGE, MEMORY_KILLED_MESSAGE):
             self._capture(monkeypatch, result=stopped)
             assert server.export_results("SELECT 1 AS a") == stopped
-
-    def test_refuses_rows_of_a_no_download_dataset(self, isolated_jobs, monkeypatch):
-        import server
-        seen = self._capture(monkeypatch)
-        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
-            "allowed": False, "dataset": "kba", "terms": "This reads rows of KBA, whose terms do not allow downloads."})
-        out = server.export_results("SELECT * FROM 's3://public-kba/kba-2026-03/sites.parquet'")
-        assert out == "SQL Error: This reads rows of KBA, whose terms do not allow downloads."
-        assert not seen
-
-    def test_export_check_route(self, monkeypatch):
-        import server
-        from starlette.applications import Starlette
-        from starlette.testclient import TestClient
-        monkeypatch.setattr(server.dataterms, "check", lambda sql: {
-            "allowed": "kba" not in sql, "dataset": None, "terms": None})
-        app = Starlette()
-        app.add_route("/exports/check", server._post_export_check, methods=["POST"])
-        client = TestClient(app)
-        assert client.post("/exports/check", json={"sql": "SELECT 1"}).json()["allowed"] is True
-        assert client.post("/exports/check", json={"sql": "SELECT * FROM kba"}).json()["allowed"] is False
-        assert client.post("/exports/check", json={"query": "SELECT 1"}).status_code == 400
 
     def test_query_never_writes_for_callers_with_private_data(self, isolated_jobs, monkeypatch):
         import server

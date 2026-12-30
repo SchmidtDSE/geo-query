@@ -22,8 +22,8 @@ GET /exports/<app>/<name> serves the file to that app's token (read_object).
 The link is the store's url_base, the same base as the app's private tile URLs,
 so the app's proxy rewrites and authorises it the same way.
 
-No download-terms check: a private export opens only for people signed in to
-the app, who can already see the rows (Carl, 2026-12-29).
+Download terms are not checked here: the app applies each dataset's STAC
+terms, and the server keeps no list of datasets (Carl, 2026-12-30).
 """
 import dataclasses
 import os
