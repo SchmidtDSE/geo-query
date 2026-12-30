@@ -62,7 +62,7 @@ spec:
                     values: ["us-west"]
       containers:
       - name: server
-        image: ghcr.io/schmidtdse/geo-query:v0.22.0@sha256:32a8fb512c464ac622dd402d2f126a0eb614cba57b7dc4107636c28edde495f0
+        image: ghcr.io/schmidtdse/geo-query:v0.23.0@sha256:04e53d0aba0da0858d5fe459dbfaa55c16c51188fbd31d4e09d3d27de8ece0d1
         imagePullPolicy: IfNotPresent
         env:
         # Release identity is supplied HERE, not baked into the image (#413). The
@@ -73,7 +73,7 @@ spec:
         # the image's own value is the commit it was built from, which stays correct
         # through a retag.
         - name: APP_VERSION
-          value: "v0.22.0"
+          value: "v0.23.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
@@ -98,6 +98,10 @@ spec:
           value: "s3://private-tiles-geo-workflows"
         - name: TILE_BUCKET_PRIVATE
           value: "1"
+        # Tiles of public data go to public-output on NRP Ceph, anonymously (#685).
+        # Private callers' tiles, uploads and the query cache stay in the bucket above.
+        - name: PUBLIC_TILE_BASE
+          value: "s3://public-output"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY
