@@ -77,7 +77,7 @@ spec:
                     values: ["nautilus-it-gpu06.fullerton.edu"]
       containers:
       - name: server
-        image: ghcr.io/schmidtdse/geo-query:v0.23.0@sha256:04e53d0aba0da0858d5fe459dbfaa55c16c51188fbd31d4e09d3d27de8ece0d1
+        image: ghcr.io/schmidtdse/geo-query:v0.24.0@sha256:8aced3369f1c46c3fe22e648045a658b1d4e0f483cb735d52a365025777e544b
         imagePullPolicy: IfNotPresent
         env:
         # Release identity is supplied HERE, not baked into the image (#413). The
@@ -88,7 +88,7 @@ spec:
         # the image's own value is the commit it was built from, which stays correct
         # through a retag.
         - name: APP_VERSION
-          value: "v0.23.0"
+          value: "v0.24.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
@@ -147,6 +147,10 @@ spec:
         # Private callers' tiles, uploads and the query cache stay in the bucket above.
         - name: PUBLIC_TILE_BASE
           value: "s3://public-output"
+        # Apps behind a login that have no granted source (#692): their exports and
+        # tiles go to the bucket above, served only to their own token. Token names.
+        - name: PRIVATE_CALLERS
+          value: "ccgp"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY
