@@ -71,6 +71,9 @@ spec:
         env:
         - name: APP_VERSION
           value: "v0.22.0"
+        # COPY in `query` is refused: models save files with export_results (#388).
+        - name: QUERY_WRITES
+          value: "refuse"
         # Bearer-token auth (#43, #454): every route except /healthz and /version
         # (and public /tiles below) needs `Authorization: Bearer <token>`. The
         # server refuses to start if this directory holds no tokens.
