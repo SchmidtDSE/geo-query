@@ -69,6 +69,11 @@ spec:
                   - key: topology.kubernetes.io/region
                     operator: In
                     values: ["us-west"]
+                  # Excluded nodes, revisited in #673. Requests
+                  # over ~1.2 KB never reach pods on gpu06 (2026-12-30, #669).
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["nautilus-it-gpu06.fullerton.edu"]
       containers:
       - name: server
         # A floor: each flight sets the build under test (see the header).
