@@ -272,6 +272,14 @@ def finish_connection(conn, s3_key: str = None, s3_secret: str = None, s3_endpoi
     # Last: no local file access for caller SQL (NRP incident 2026-11-06),
     # apart from one private export's own work directory (#388), admitted only
     # when it is a directory directly under the export work root.
+    # The spare worker set memory_limit when it was prepared, maybe hours ago.
+    # Set it again from the node's free memory now, before lock_down freezes it.
+    mem_sql = memory_limit_sql()
+    if mem_sql:
+        try:
+            conn.sql(mem_sql)
+        except Exception as e:
+            print(f"⚠️ memory_limit setup skipped: {mem_sql!r}: {e}", file=sys.stderr)
     write_dir = exports.admitted_work_dir(write_dir)
     lock_down(conn, extra_dirs=(write_dir,) if write_dir else ())
 
