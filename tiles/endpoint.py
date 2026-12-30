@@ -338,11 +338,14 @@ def _tile_files(con, meta: dict, z: int, x: int, y: int, target_res: int) -> lis
     return [f for f in level if (m := _H0_PARTITION.search(f)) is None or m.group(1) in h0s]
 
 
-def _plan_tile(app_state, con, store, namespace: str, name: str, z: int, x: int, y: int):
+def _plan_tile(app_state, con, store, namespace: str, name: str, z: int, x: int, y: int,
+               recheck: bool = False):
     """(sql, target_res) for one tile. (None, None) when there is no such
     tileset or its files are gone or changed; (None, res) when the tile is
-    empty. Raises StorageUnavailable when the files could not be checked."""
-    for refresh in (False, True):
+    empty. Raises StorageUnavailable when the files could not be checked.
+    `recheck` reads the metadata and checks the files again, whatever is
+    remembered: used after the files failed to read."""
+    for refresh in ((True,) if recheck else (False, True)):
         meta = _get_cached_metadata(app_state, store, name, refresh=refresh)
         if meta is None:
             return None, None
@@ -356,7 +359,9 @@ def _plan_tile(app_state, con, store, namespace: str, name: str, z: int, x: int,
         files = _tile_files(con, meta, z, x, y, target_res)
         if not files:
             return None, target_res
-        if integrity.files_servable(store, store.output_uri(name), {f: meta["files"][f] for f in files}):
+        tags, uri = {f: meta["files"][f] for f in files}, store.output_uri(name)
+        if (integrity.files_present(store_marker_connection(store).cursor(), store, uri, tags)
+                if recheck else integrity.files_servable(store, uri, tags)):
             return _build_tile_sql(namespace, name, z, x, y, target_res, meta["finest_res"],
                                    files=files), target_res
         # Perhaps another replica rebuilt the tileset: read its metadata again.
@@ -450,21 +455,31 @@ async def serve_tile(request: Request) -> Response:
         return Response(status_code=404)
 
     con = _serve_connection(request, store)
-    try:
-        sql, target_res = await anyio.to_thread.run_sync(
-            _plan_tile, request.app.state, con, store, namespace, name, z, x, y)
-    except integrity.StorageUnavailable as e:
-        print(f"Tile {z}/{x}/{y} not checked: {e}", file=sys.stderr)
-        return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "5"})
-    if target_res is None:
-        return Response(status_code=404)
-    if sql is None:
-        return Response(status_code=204, headers={"Cache-Control": _cache_control(store)})
-    t0 = time.perf_counter()
-    try:
-        mvt_bytes = await anyio.to_thread.run_sync(_run_tile_query, con, sql)
-    except Exception as e:
-        print(f"Tile {z}/{x}/{y} error: {e}", file=sys.stderr)
+    failed_sql = None
+    # A read can fail because a file was overwritten or expired since it was
+    # last checked. Then check again: a lost tileset answers 404, and one
+    # rebuilt meanwhile, whose files have new names, is read once more.
+    for recheck in (False, True):
+        try:
+            sql, target_res = await anyio.to_thread.run_sync(
+                _plan_tile, request.app.state, con, store, namespace, name, z, x, y, recheck)
+        except integrity.StorageUnavailable as e:
+            print(f"Tile {z}/{x}/{y} not checked: {e}", file=sys.stderr)
+            return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "5"})
+        if target_res is None:
+            return Response(status_code=404)
+        if sql is None:
+            return Response(status_code=204, headers={"Cache-Control": _cache_control(store)})
+        if sql == failed_sql:
+            return Response(status_code=500)
+        t0 = time.perf_counter()
+        try:
+            mvt_bytes = await anyio.to_thread.run_sync(_run_tile_query, con, sql)
+            break
+        except Exception as e:
+            print(f"Tile {z}/{x}/{y} error: {e}", file=sys.stderr)
+            failed_sql = sql
+    else:
         return Response(status_code=500)
     # Per-tile serve timing (#178) — grep [tile-serve] to spot fat/slow tiles
     # (the symptom of an over-fine zoom->resolution mapping).
