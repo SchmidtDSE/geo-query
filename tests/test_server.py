@@ -1647,6 +1647,31 @@ class TestExportResults:
         assert client.get("/exports/app/..%2Fx-0123456789abcdef.csv",
                           headers={"x-caller": "app"}).status_code == 404
 
+    def test_listed_private_caller_exports_behind_its_token(self, isolated_jobs, monkeypatch, tmp_path):
+        """PRIVATE_CALLERS alone, no granted source and no TILE_STORES (#692)."""
+        import server
+        seen = self._capture(monkeypatch)
+        for name in ("TILE_STORES", "S3_SOURCES", "S3_SOURCES_PRIVATE"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("TILE_BUCKET_BASE", str(tmp_path / "bucket"))
+        monkeypatch.setenv("TILE_BUCKET_PRIVATE", "1")
+        monkeypatch.setenv("PRIVATE_CALLERS", "coasts")
+        got = {}
+
+        def private(sql, store, caller, name, *rest):
+            got.update(base=store.base, link=server.exports.link(store, caller, name))
+            return "ok"
+        monkeypatch.setattr(server, "_export_private", private)
+        assert server._caller_has_private_data("coasts")
+        assert not server._caller_has_private_data("public")
+        token = server.CALLER_TOKEN.set("coasts")
+        try:
+            assert server.export_results("SELECT 1 AS a") == "ok"
+        finally:
+            server.CALLER_TOKEN.reset(token)
+        assert got["base"] == str(tmp_path / "bucket") + "/exports/coasts"
+        assert "/exports/coasts/" in got["link"] and not seen
+
     def test_private_caller_with_a_store_sees_the_tool(self, isolated_jobs, monkeypatch, tmp_path):
         import anyio, server
         from mcp.types import ListToolsRequest

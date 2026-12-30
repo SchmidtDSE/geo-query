@@ -25,8 +25,12 @@ gets a private store from TILE_STORES, a JSON object keyed by token name:
 - `url_base` is where the app's browser fetches tiles: the app's own proxy,
   which adds its token. Defaults to MCP_PUBLIC_BASE_URL.
 
+PRIVATE_CALLERS (#692), a comma-separated list of token names, gives the same
+treatment to apps behind a login that have no granted source: their tiles and
+exports go to a private store, never the public one.
+
 Private tiles are served at /tiles/hex-<caller>/<hash>/..., only to requests
-authorised by that caller's token. A caller with grants and no store cannot
+authorised by that caller's token. A private caller with no store cannot
 build tiles: register_hex_tiles refuses rather than fall back to the public
 store.
 
@@ -34,7 +38,7 @@ A private tile bucket (#594). With TILE_BUCKET_PRIVATE=1, TILE_BUCKET_BASE is a
 bucket with no anonymous access, read and written with the tile key
 (TILE_WRITE_KEY_ID / TILE_WRITE_SECRET, see tiles.db). The key is held only by
 connections that never run caller SQL, including the one that serves public
-tiles. A caller with grants and no TILE_STORES entry then gets a prefix of that
+tiles. A private caller with no TILE_STORES entry then gets a prefix of that
 bucket, <TILE_BUCKET_BASE>/private/<caller>/, served only to its token, so no
 app needs a bucket or key of its own.
 
@@ -221,14 +225,14 @@ def private_store(owner: str) -> TileStore | None:
     """The private store for `owner`, or None.
 
     Its TILE_STORES entry if it has one. Otherwise, in a private tile bucket
-    (#594), a caller with grants gets <TILE_BUCKET_BASE>/private/<owner>,
+    (#594), a private caller gets <TILE_BUCKET_BASE>/private/<owner>,
     under the deployment's tile key scoped to that prefix.
     """
     if not owner or not _OWNER.fullmatch(owner):
         return None
     cfg = _configured().get(owner)
     if not isinstance(cfg, dict) or not str(cfg.get("base", "")).strip():
-        if tile_bucket_private() and has_grants(owner) and _prefixes_allowed():
+        if tile_bucket_private() and is_private_caller(owner) and _prefixes_allowed():
             return TileStore(namespace=_PRIVATE_PREFIX + owner,
                              base=f"{_bucket_base()}/private/{owner}",
                              url_base=_public_base_url(), owner=owner,
@@ -261,10 +265,28 @@ def has_grants(caller: str) -> bool:
     return False
 
 
+def private_callers() -> frozenset[str]:
+    """PRIVATE_CALLERS: token names of apps whose files must stay behind their
+    login, whether or not a private source is granted to them (#692)."""
+    raw = os.environ.get("PRIVATE_CALLERS", "")
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
+def is_private_caller(caller: str) -> bool:
+    """True when `caller` is listed in PRIVATE_CALLERS or has a granted source."""
+    return bool(caller) and (caller in private_callers() or has_grants(caller))
+
+
+def unknown_private_callers(token_names) -> list[str]:
+    """PRIVATE_CALLERS names that are no loaded token: likely a typo, which
+    would leave the app it was meant for public."""
+    return sorted(private_callers() - set(token_names))
+
+
 def store_for_caller(caller: str) -> TileStore:
     """The store a caller's hex tile builds and status polls use.
 
-    Raises TileStoreError for a caller with grants and no private store, so its
+    Raises TileStoreError for a private caller with no private store, so its
     tiles never fall back to the public bucket.
     """
     store = private_store(caller)
@@ -277,10 +299,10 @@ def store_for_caller(caller: str) -> TileStore:
             "Hex tiles are not available to this app right now: the key of its private "
             "tile store could not be read. Ask the server's operators."
         )
-    if has_grants(caller):
+    if is_private_caller(caller):
         raise TileStoreError(
-            "Hex tiles are not available to this app on this server: it reads private "
-            "data, and no private tile store is configured for it. Ask the server's "
+            "Hex tiles are not available to this app on this server: it is a private "
+            "app, and no private tile store is configured for it. Ask the server's "
             "operators to add one (TILE_STORES) or to use a private tile bucket "
             "(TILE_BUCKET_PRIVATE)."
         )

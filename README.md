@@ -288,6 +288,7 @@ pytest --cov=. tests/
 - `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` - turn on DNS-rebinding protection for `/mcp`, comma-separated (see [Running on localhost](#running-on-localhost))
 - `MCP_MAX_REQUEST_BODY_SIZE` - largest MCP request body accepted, in bytes (default 32 MiB; mcp's own default of 4 MiB rejected glen-charts' uploaded areas)
 - `S3_ALLOWED_ENDPOINTS` - extra hosts accepted as the `query` tool's `s3_endpoint`, comma-separated
+- `PRIVATE_CALLERS` - comma-separated token names of apps behind a login, whose tiles and exports go to a private store (see [Private apps](#private-apps))
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
 - `PUBLIC_TILE_BASE` - where tiles of public data go when that is not `TILE_BUCKET_BASE`, for example `s3://public-output` (see [Public tiles outside the private bucket](#public-tiles-outside-the-private-bucket))
 - `TILE_VERIFY_SECONDS` - how long a public tile file is served before its ETag is checked again (default 60)
@@ -354,13 +355,25 @@ Browsers never read the tile bucket: the server renders every tile and `metadata
 
 The key is held only by connections that never run caller SQL: the build's writer, the build-marker reader and the connection that serves tiles. Callers' `query` and build-source connections cannot read the bucket, so the bucket's contents cannot be listed or read except through `/tiles`. Public tiles keep `Cache-Control: public`.
 
-In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. The server refuses to start in this mode when the bucket is named `public-*` or no tile key is set, rather than start and fail every tile request.
+In this mode a private caller (one with granted sources, below, or listed in `PRIVATE_CALLERS`) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. The server refuses to start in this mode when the bucket is named `public-*` or no tile key is set, rather than start and fail every tile request.
 
 Tileset names are a hash of the SQL and options, so anyone who can guess the SQL can compute a tile URL. With `TILE_NAME_KEY` set, the hash is keyed with that secret and the URLs cannot be computed. Setting or changing it renames every tileset, so each is rebuilt once.
 
+### Private apps
+
+An app behind a login may read only public data, yet the files made for its users should still stay behind that login (#692). List its token name in `PRIVATE_CALLERS`, for example `PRIVATE_CALLERS=app-a,app-b`. The server then treats it as it does a caller with granted sources, with no source needed:
+
+- `export_results` files go to its private store and `/exports/<caller>/…` links open only with its token;
+- its hex tiles are served at `/tiles/hex-<caller>/…`, only with its token;
+- `query` refuses `COPY`, `EXPORT` and `ATTACH`, and its cached results are its own.
+
+The store is its `TILE_STORES` entry, or a prefix of the private tile bucket. With neither, `register_hex_tiles` and `export_results` refuse rather than write to a public bucket. Uploads are kept apart by caller whether or not it is listed. Callers not on the list and without grants stay public; the server warns at startup about a listed name that is no loaded token.
+
+**Set up the app's proxy first.** It must add the app's token on `GET /exports/<caller>/` and `GET /tiles/hex-<caller>/`, behind the sign-in, and rewrite both URLs in `/mcp` responses to its own host. Otherwise the app's new hex layers and export links answer 404. Files the app made before it was listed stay where they are.
+
 ### Public tiles outside the private bucket
 
-Public data does not need a key or a private bucket. With `PUBLIC_TILE_BASE` set, for example to `s3://public-output`, a caller with no granted sources and no private store gets its tiles written there anonymously, on the default S3 endpoint (#685). Callers with private data, the query cache, uploads and private exports stay in `TILE_BUCKET_BASE`.
+Public data does not need a key or a private bucket. With `PUBLIC_TILE_BASE` set, for example to `s3://public-output`, a caller that is not private and has no private store gets its tiles written there anonymously, on the default S3 endpoint (#685). Callers with private data, the query cache, uploads and private exports stay in `TILE_BUCKET_BASE`.
 
 Such a bucket may accept writes from anyone and expire its objects, so the server checks a tileset before using it:
 
@@ -387,9 +400,9 @@ The file is parsed on a connection that holds no key and can read only the uploa
 `export_results` is the route for files a user downloads (#388). It takes one SELECT, and the server writes the whole result with `COPY` to a name it chooses: a slug of the model's `title` plus 16 random hex characters, so a link cannot be guessed. Public exports go anonymously to `EXPORT_BASE` (default `s3://public-output/exports`), which expires objects after 30 days, and the link uses `EXPORT_PUBLIC_URL` (default `https://s3-west.nrp-nautilus.io/public-output/exports`). The SQL runs in a query worker with the same checks, time limit and slot as `query`.
 
 - `EXPORTS=off` turns the tool off for every caller; `EXPORT_DISABLED_CALLERS` (comma-separated token names) turns it off for some, for an app that wants no download option at all (wyoming). Where the tool can only refuse (exports off, or a caller with private data and no private store), it is also left out of that caller's `tools/list`, so the agent is not offered it. glen apps can also hide the tool with the MCP plugin's `exclude`.
-- **Private exports.** A caller with granted private sources or a private tile store exports into that store, not `public-output`: `s3://<tile bucket>/exports/<app>/<name>` in a private tile bucket (one expiry rule on `exports/` covers every app, as for `uploads/`), or `<base>/exports/<name>` in its own `TILE_STORES` store. The store's key never sits on a connection that runs caller SQL. The query worker writes the SELECT as Parquet to a fresh local directory under `EXPORT_WORK_ROOT` (default `<DUCKDB_TEMP_ROOT>/geo-query-exports`), the only local directory it admits, and a connection holding only the store key, scoped to the export prefix, converts that file into the store. `EXPORT_MAX_BYTES` (default 1 GiB) caps the Parquet file and the written file. `GET /exports/<app>/<name>` serves the file as a download to that app's token only; anyone else gets 404. The link uses the store's `url_base`, like the app's private tile URLs, so the app's proxy rewrites it and adds the token the same way: each private app's nginx needs a `sub_filter` from `<server base>/exports/` to its own host (unless `url_base` is already that host) and a GET-only `location /exports/<app>/` behind its sign-in. The result ends "Only people signed in to this app can open this link. It expires in 30 days."
+- **Private exports.** A caller listed in `PRIVATE_CALLERS`, with granted private sources or with a private tile store exports into that store, not `public-output`: `s3://<tile bucket>/exports/<app>/<name>` in a private tile bucket (one expiry rule on `exports/` covers every app, as for `uploads/`), or `<base>/exports/<name>` in its own `TILE_STORES` store. The store's key never sits on a connection that runs caller SQL. The query worker writes the SELECT as Parquet to a fresh local directory under `EXPORT_WORK_ROOT` (default `<DUCKDB_TEMP_ROOT>/geo-query-exports`), the only local directory it admits, and a connection holding only the store key, scoped to the export prefix, converts that file into the store. `EXPORT_MAX_BYTES` (default 1 GiB) caps the Parquet file and the written file. `GET /exports/<app>/<name>` serves the file as a download to that app's token only; anyone else gets 404. The link uses the store's `url_base`, like the app's private tile URLs, so the app's proxy rewrites it and adds the token the same way: each private app's nginx needs a `sub_filter` from `<server base>/exports/` to its own host (unless `url_base` is already that host) and a GET-only `location /exports/<app>/` behind its sign-in. The result ends "Only people signed in to this app can open this link. It expires in 30 days."
 - `QUERY_WRITES=refuse` makes `query` refuse `COPY`, `EXPORT` and `ATTACH` (checked with DuckDB's parser), so `export_results` is the only way a model writes a file. Default `allow`: models in benchmark runs still write scratch files to `public-output`.
-- A caller with granted private sources or a private tile store is always refused those statements in `query`, whatever `QUERY_WRITES` says: a file in a public bucket would reach people outside the app.
+- A caller listed in `PRIVATE_CALLERS`, with granted private sources or with a private tile store is always refused those statements in `query`, whatever `QUERY_WRITES` says: a file in a public bucket would reach people outside the app.
 - `register_hex_tiles` and `export_results` accept exactly one SELECT in `sql`, since they place it inside their own statements.
 - **Download terms.** The server applies no dataset's download terms and keeps no list of datasets. A dataset's STAC collection is the record of its terms (for example `"glen:download": false`), and the app applies them, to its own download buttons and to `export_results` calls alike. Adding a dataset to the catalog never needs a change here.
 
@@ -397,7 +410,7 @@ The file is parsed on a connection that holds no key and can read only the uploa
 
 A report app sends the same opening SQL for every visitor. With a private tile bucket, the server keeps each successful read-only `query` result for an hour, so later identical calls answer at once instead of running again (#618). Entries are small parquet files at `<TILE_BUCKET_BASE>/query-cache/<key>.parquet`, read and written on a connection that holds only the tile key and never runs caller SQL. They are not kept in pod memory, since a repeated request seldom reaches the same replica.
 
-The key is a hash of the SQL, the `s3_endpoint`, `s3_scope`, `s3_region` and `s3_url_style` arguments, the image's `GIT_SHA`, and a fingerprint of the files the SQL reads (below). When the caller has private grants, or the SQL reads the upload store, the caller's token name is part of the key too, so such a result is served only to that caller.
+The key is a hash of the SQL, the `s3_endpoint`, `s3_scope`, `s3_region` and `s3_url_style` arguments, the image's `GIT_SHA`, and a fingerprint of the files the SQL reads (below). When the caller is private, or the SQL reads the upload store, the caller's token name is part of the key too, so such a result is served only to that caller.
 
 Only one SELECT, WITH or FROM statement is cached. It must not contain a write or a setting change, a function whose value changes between runs (`random()`, `now()`, sampling), `s3_key` or `s3_secret`, or a path in `s3://public-output`, whose files agents rewrite in place (#571). Errors are not cached. A cached result's text is unchanged; its `_meta` carries `geo-query/cache: {"hit": true, "age_seconds": N}`, which the model does not see, and the server log says `cached`.
 

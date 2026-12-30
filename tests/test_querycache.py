@@ -97,6 +97,11 @@ class TestKey:
     def test_callers_without_grants_share(self, local_cache):
         assert querycache.key_for(SQL, caller="app-a") == querycache.key_for(SQL, caller="app-b")
 
+    def test_listed_private_caller_gets_its_own_key(self, local_cache, monkeypatch):
+        monkeypatch.setenv("PRIVATE_CALLERS", "app-a")
+        assert querycache.key_for(SQL, caller="app-a") != querycache.key_for(SQL, caller="app-b")
+        assert querycache.key_for(SQL, caller="app-b") == querycache.key_for(SQL, caller="app-c")
+
     def test_granted_caller_gets_its_own_key(self, local_cache, monkeypatch):
         monkeypatch.setenv("S3_SOURCES", '[{"name": "wy", "endpoint": "s3.example.org", '
                                          '"scope": "s3://private-wy", "key_id": "K", '
