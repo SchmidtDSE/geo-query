@@ -1341,6 +1341,21 @@ class TestRegisterHexTilesAsync:
         assert second["status"] == "done"
         assert second.get("cache_hit") is True
 
+    def test_changed_tileset_is_rebuilt_at_once(self, isolated_jobs, monkeypatch, tmp_path):
+        """A finished tileset with a missing file is not "done", and the lock
+        its own build left behind does not hold up the rebuild (#680, #685)."""
+        import server
+        monkeypatch.setattr(server, "_BUILD_INLINE_WAIT_SECONDS", 30.0)
+        sql = "SELECT h3_latlng_to_cell(37.8, -122.3, 5) AS h5, 1.0 AS val"
+        h = server.register_hex_tiles(sql=sql, agg="AVG")["hash"]
+        assert server.get_hex_tile_status(hash=h)["status"] == "done"
+
+        next((tmp_path / "tiles" / "hex" / h / "res=2").glob("*.parquet")).unlink()
+        assert server.get_hex_tile_status(hash=h)["status"] == "unknown"
+        again = server.register_hex_tiles(sql=sql, agg="AVG")
+        assert again["status"] == "done" and not again.get("cache_hit")
+        assert server.get_hex_tile_status(hash=h)["status"] == "done"
+
     def test_concurrent_calls_for_same_hash_dedupe(self, isolated_jobs, monkeypatch):
         """Two register_hex_tiles calls with identical args while the first
         is still running should share one background future, not start two

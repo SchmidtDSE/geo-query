@@ -23,3 +23,6 @@ pandas==3.0.5
 pyarrow==25.0.1
 uvicorn
 tabulate
+# HEAD requests that check public tile files (tiles/integrity.py). Already a
+# dependency of mcp.
+httpx

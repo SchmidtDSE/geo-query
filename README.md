@@ -289,6 +289,8 @@ pytest --cov=. tests/
 - `MCP_MAX_REQUEST_BODY_SIZE` - largest MCP request body accepted, in bytes (default 32 MiB; mcp's own default of 4 MiB rejected glen-charts' uploaded areas)
 - `S3_ALLOWED_ENDPOINTS` - extra hosts accepted as the `query` tool's `s3_endpoint`, comma-separated
 - `TILE_BUCKET_BASE` - where `register_hex_tiles` writes tile pyramids (default: `s3://public-output`)
+- `PUBLIC_TILE_BASE` - where tiles of public data go when that is not `TILE_BUCKET_BASE`, for example `s3://public-output` (see [Public tiles outside the private bucket](#public-tiles-outside-the-private-bucket))
+- `TILE_VERIFY_SECONDS` - how long a public tile file is served before its ETag is checked again (default 60)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
 - `QUERY_CACHE_TTL`, `QUERY_CACHE_SOURCE_TTL`, `QUERY_CACHE_MAX_BYTES`, `QUERY_CACHE_EPOCH` - lifetime of an entry whose source files could not all be listed (default 3600 s, `0` = cache off), lifetime of one whose files were all listed (default 7 days, `0` = no listing), per-entry size cap (default 1 MiB) and invalidation value of the repeated-query cache, on only with a private tile bucket (see [Repeated queries](#repeated-queries))
@@ -355,6 +357,18 @@ The key is held only by connections that never run caller SQL: the build's write
 In this mode a caller with granted sources (below) and no `TILE_STORES` entry gets a prefix of the bucket, `<TILE_BUCKET_BASE>/private/<caller>/`, served only to its token, so no app needs a bucket or key of its own. The server refuses to start in this mode when the bucket is named `public-*` or no tile key is set, rather than start and fail every tile request.
 
 Tileset names are a hash of the SQL and options, so anyone who can guess the SQL can compute a tile URL. With `TILE_NAME_KEY` set, the hash is keyed with that secret and the URLs cannot be computed. Setting or changing it renames every tileset, so each is rebuilt once.
+
+### Public tiles outside the private bucket
+
+Public data does not need a key or a private bucket. With `PUBLIC_TILE_BASE` set, for example to `s3://public-output`, a caller with no granted sources and no private store gets its tiles written there anonymously, on the default S3 endpoint (#685). Callers with private data, the query cache, uploads and private exports stay in `TILE_BUCKET_BASE`.
+
+Such a bucket may accept writes from anyone and expire its objects, so the server checks a tileset before using it:
+
+- `metadata.json` names every file of the tileset with its ETag. Files are read by name only, so the bucket need not allow listing, and a file someone adds is never read.
+- `metadata.json` and the build's lock and failure markers are signed with a key derived from `TILE_NAME_KEY`. Without that key they are unsigned, and the server warns at startup.
+- `register_hex_tiles` checks every file with a HEAD request before it reuses a tileset, and rebuilds it if one is missing or changed. A tile request checks the files it reads, at most once per `TILE_VERIFY_SECONDS`, and answers 404 if they do not match.
+
+Tilesets in a private bucket are only checked for missing files, against expiry rules (#680). Tilesets built before files were recorded are rebuilt on their next registration.
 
 ### Uploaded tables
 

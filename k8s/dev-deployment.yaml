@@ -81,8 +81,7 @@ spec:
         # add their token server-side in their nginx.
         - name: MCP_AUTH_TOKENS_DIR
           value: /etc/mcp-tokens
-        # Hex tiles are served without a token. The pyramids are in a private
-        # bucket (#594), and only this server reads it.
+        # Hex tiles of public data are served without a token.
         - name: MCP_AUTH_PUBLIC_TILES
           value: "true"
         # Private tile bucket (#594, #595) on NRP rustfs, shared by prod, dev
@@ -92,6 +91,10 @@ spec:
           value: "s3://private-tiles-biodiversity/dev"
         - name: TILE_BUCKET_PRIVATE
           value: "1"
+        # Tiles of public data go to public-output on NRP Ceph, anonymously (#685).
+        # Private callers' tiles, uploads and the query cache stay in the bucket above.
+        - name: PUBLIC_TILE_BASE
+          value: "s3://public-output"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY

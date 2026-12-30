@@ -11,6 +11,7 @@ import threading
 import duckdb
 
 from s3config import default_endpoint, default_s3_secret_sql, granted_secret_sql, infer_use_ssl, source_secret_sql, sql_quote
+from tiles.store import keyed, public_tile_base
 from dbconfig import connect_config, disable_persistent_secrets_sql, lock_down, memory_limit_sql, spill_sql
 
 
@@ -145,7 +146,7 @@ def build_tile_connection(threads: int | None = None, grantee: str = "") -> duck
     # (NRP incident 2026-11-06). A local TILE_BUCKET_BASE (tests) stays reachable
     # so tiles can be served from it. On S3, what this connection may write is
     # decided by its credentials: with split_tile_writes() it has no write key.
-    lock_down(con, extra_dirs=(tile_bucket_base(),))
+    lock_down(con, extra_dirs=(tile_bucket_base(), public_tile_base()))
     return con
 
 
@@ -162,7 +163,7 @@ def build_tile_writer_connection(threads: int | None = None) -> duckdb.DuckDBPyC
         return build_tile_connection(threads)
     con = _base_tile_connection(threads)
     con.sql(tile_write_secret_sql())
-    lock_down(con, extra_dirs=(tile_bucket_base(),))
+    lock_down(con, extra_dirs=(tile_bucket_base(), public_tile_base()))
     return con
 
 
@@ -186,9 +187,10 @@ def marker_connection() -> duckdb.DuckDBPyConnection:
     """
     global _marker_con, _marker_con_base
     with _marker_con_lock:
-        # Rebuilt if TILE_BUCKET_BASE changes (tests point it at a temp dir):
-        # the lock admits only the base it was built with.
-        if _marker_con is None or _marker_con_base != tile_bucket_base():
+        # Rebuilt if the tile bases change (tests point them at a temp dir):
+        # the lock admits only the bases it was built with.
+        bases = (tile_bucket_base(), public_tile_base())
+        if _marker_con is None or _marker_con_base != bases:
             con = duckdb.connect(":memory:", config=connect_config(1))
             con.sql(disable_persistent_secrets_sql())
             con.sql("LOAD httpfs")
@@ -200,8 +202,8 @@ def marker_connection() -> duckdb.DuckDBPyConnection:
             con.sql(default_s3_secret_sql())
             for stmt in source_secret_sql():
                 con.sql(stmt)
-            lock_down(con, extra_dirs=(tile_bucket_base(),))
-            _marker_con, _marker_con_base = con, tile_bucket_base()
+            lock_down(con, extra_dirs=(tile_bucket_base(), public_tile_base()))
+            _marker_con, _marker_con_base = con, bases
         return _marker_con
 
 
@@ -229,6 +231,8 @@ def store_writer_connection(store, threads: int | None = None) -> duckdb.DuckDBP
     For a store that is not isolated (the public store in a public bucket)
     this is build_tile_writer_connection(), unchanged.
     """
+    if not keyed(store):
+        return build_tile_connection(threads)
     if not store.isolated:
         return build_tile_writer_connection(threads)
     return _store_connection(store, threads)

@@ -174,8 +174,8 @@ def _absent_object(e: Exception) -> bool:
 
 
 def _store():
-    from tiles.store import public_store
-    return public_store()
+    from tiles.store import bucket_store
+    return bucket_store()
 
 
 def base() -> str:
