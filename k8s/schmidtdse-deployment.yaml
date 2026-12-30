@@ -102,7 +102,7 @@ spec:
                     values: ["nautilus-it-gpu06.fullerton.edu"]
       containers:
       - name: server
-        image: ghcr.io/schmidtdse/geo-query:v0.24.0@sha256:8aced3369f1c46c3fe22e648045a658b1d4e0f483cb735d52a365025777e544b
+        image: ghcr.io/schmidtdse/geo-query:v0.25.0@sha256:5d3ff3f5c6e8ca283e75a87b4b188ba648cc80bb0e9ae6fcb98c8ac77800598d
         imagePullPolicy: IfNotPresent
         env:
         # Release identity is supplied HERE, not baked into the image (#413). The
@@ -113,7 +113,7 @@ spec:
         # the image's own value is the commit it was built from, which stays correct
         # through a retag.
         - name: APP_VERSION
-          value: "v0.24.0"
+          value: "v0.25.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
@@ -171,9 +171,14 @@ spec:
         - name: TILE_BUCKET_PRIVATE
           value: "1"
         # Tiles of public data go to public-output on NRP Ceph, anonymously (#685).
-        # Private callers' tiles, uploads and the query cache stay in the bucket above.
+        # Private callers' files stay in the bucket above.
         - name: PUBLIC_TILE_BASE
           value: "s3://public-output"
+        # The same for public callers' uploads and cached results (#689).
+        - name: PUBLIC_UPLOAD_BASE
+          value: "s3://public-output/uploads"
+        - name: PUBLIC_QUERY_CACHE_BASE
+          value: "s3://public-output/query-cache"
         # Apps behind a login that have no granted source (#692): their exports and
         # tiles go to the bucket above, served only to their own token. Token names.
         - name: PRIVATE_CALLERS
