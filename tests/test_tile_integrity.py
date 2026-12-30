@@ -153,6 +153,71 @@ class TestRebuild:
         assert not lock_belongs_to_finished_build(None, 20)
 
 
+class TestReadFailure:
+    """Files lost after their last check, which is still remembered."""
+
+    @pytest.fixture(autouse=True)
+    def remember(self, public, monkeypatch):
+        monkeypatch.setattr(integrity, "_VERIFY_SECONDS", 3600)
+
+    def test_overwritten_file_answers_404(self, con, public, client):
+        h = _build(con)
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 200
+        for f in _files(public, h, 5):
+            f.write_bytes(b"overwritten")
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 404
+
+    def test_tileset_rebuilt_meanwhile_is_served(self, con, public, client):
+        h = _build(con)
+        first = client.get(f"/tiles/hex/{h}/{TILE}")
+        for f in _files(public, h, 5):
+            f.write_bytes(b"overwritten")
+        assert _build(con) == h
+        # The old files stay broken: only the new metadata names good ones.
+        again = client.get(f"/tiles/hex/{h}/{TILE}")
+        assert again.status_code == 200 and len(again.content) == len(first.content)
+
+    def test_expired_file_in_a_keyed_store_answers_404(self, con, tmp_path, client, monkeypatch):
+        monkeypatch.delenv("PUBLIC_TILE_BASE")
+        monkeypatch.setenv("TILE_WRITE_KEY_ID", "TK")
+        assert keyed(public_store())
+        h = _build(con)
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 200
+        for f in _files(tmp_path / "private", h, 5):
+            f.unlink()
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 404
+
+    def test_other_errors_stay_500(self, con, client, monkeypatch):
+        from tiles import endpoint
+        h = _build(con)
+        calls = []
+
+        def fail(*a):
+            calls.append(a)
+            raise RuntimeError("boom")
+        monkeypatch.setattr(endpoint, "_run_tile_query", fail)
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 500
+        assert len(calls) == 1
+
+    def test_no_answer_from_storage_is_503(self, con, public, client, monkeypatch):
+        h = _build(con)
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 200
+        for f in _files(public, h, 5):
+            f.write_bytes(b"overwritten")
+
+        def down(uri):
+            raise integrity.StorageUnavailable("down")
+        monkeypatch.setattr(integrity, "file_tag", down)
+        assert client.get(f"/tiles/hex/{h}/{TILE}").status_code == 503
+
+    def test_failed_listing_of_a_keyed_store_is_no_answer(self, public):
+        import duckdb
+        c = duckdb.connect()
+        c.close()
+        with pytest.raises(integrity.StorageUnavailable):
+            integrity.files_present(c, bucket_store(), "x/", {"res=5/a.parquet": None})
+
+
 class TestSignature:
     def _uri(self, h):
         return public_store().output_uri(h)

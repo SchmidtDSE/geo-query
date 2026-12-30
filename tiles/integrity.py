@@ -24,6 +24,7 @@ import os
 import threading
 import time
 
+import duckdb
 import httpx
 
 from s3config import default_object_url
@@ -159,6 +160,7 @@ def _changed(files: dict[str, str | None], max_age: float) -> bool:
             if now - _verified.get((u, t), float("-inf")) >= max_age]
     for (uri, tag), found in zip(todo, file_tags([u for u, _ in todo])):
         if not tag or found != tag:
+            _verified.pop((uri, tag), None)
             return True
         if len(_verified) >= _VERIFIED_MAX:
             _verified.clear()
@@ -176,6 +178,27 @@ def files_servable(store, output_uri: str, files: dict) -> bool:
     return not _changed({output_uri + n: t for n, t in files.items()}, _VERIFY_SECONDS)
 
 
+def _listed(con, output_uri: str, files) -> bool:
+    """Whether a listing of a keyed store shows every one of `files`."""
+    quoted = output_uri.replace("'", "''")
+    found = {r[0] for r in con.sql(
+        f"SELECT file FROM glob('{quoted}res=*/**/*.parquet')").fetchall()}
+    return all(output_uri + n in found for n in files)
+
+
+def files_present(con, store, output_uri: str, files: dict) -> bool:
+    """files_servable() without the memory of earlier checks, and for a keyed
+    store too: used after a tile's files failed to read. Raises
+    StorageUnavailable when storage gives no answer."""
+    if not keyed(store):
+        return not _changed({output_uri + n: t for n, t in files.items()}, 0)
+    try:
+        return _listed(con, output_uri, files)
+    except duckdb.Error as e:
+        # The type only: an S3 error can carry the key ID.
+        raise StorageUnavailable(f"could not list the tileset: {type(e).__name__}") from None
+
+
 def tileset_intact(con, store, output_uri: str, metadata: dict) -> bool:
     """Whether every file of a built tileset is still there, unchanged.
 
@@ -186,10 +209,7 @@ def tileset_intact(con, store, output_uri: str, metadata: dict) -> bool:
     if not files:
         return False
     if keyed(store):
-        quoted = output_uri.replace("'", "''")
-        found = {r[0] for r in con.sql(
-            f"SELECT file FROM glob('{quoted}res=*/**/*.parquet')").fetchall()}
-        return all(output_uri + n in found for n in files)
+        return _listed(con, output_uri, files)
     try:
         return not _changed({output_uri + n: t for n, t in files.items()}, 0)
     except StorageUnavailable:
