@@ -77,11 +77,16 @@ spec:
       containers:
       - name: server
         # A floor: each flight sets the build under test (see the header).
-        image: ghcr.io/schmidtdse/geo-query:v0.10.0@sha256:a41f1da0149bb7d7a150f5840fa918e6b6dd7b09abb2727844ffeee740cdcdc6
+        image: ghcr.io/schmidtdse/geo-query:v0.22.0@sha256:32a8fb512c464ac622dd402d2f126a0eb614cba57b7dc4107636c28edde495f0
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.10.0"
+          value: "v0.22.0"
+        # COPY in `query` is refused: models save files with export_results
+        # (#388). The migration round (glen-benchmark#332, 2026-12-30) found
+        # no answers that needed COPY.
+        - name: QUERY_WRITES
+          value: "refuse"
         # One query at a time per pod (#530); more replicas carry the load.
         - name: MCP_QUERY_CONCURRENCY
           value: "1"
