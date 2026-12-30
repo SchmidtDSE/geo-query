@@ -95,6 +95,11 @@ spec:
         # Private callers' tiles, uploads and the query cache stay in the bucket above.
         - name: PUBLIC_TILE_BASE
           value: "s3://public-output"
+        # The same for public callers' uploads and cached results (#689).
+        - name: PUBLIC_UPLOAD_BASE
+          value: "s3://public-output/uploads"
+        - name: PUBLIC_QUERY_CACHE_BASE
+          value: "s3://public-output/query-cache"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY

@@ -1553,6 +1553,10 @@ if __name__ == "__main__":
     print(_describe_transport_security(_TRANSPORT_SECURITY), file=sys.stderr)
     print(f"📦 Uploads: {uploads.upload_base()}/<caller>/" if uploads.enabled()
           else "📦 Uploads off (no UPLOAD_READ_KEY_ID)", file=sys.stderr)
+    if uploads.public_upload_base():
+        print(f"📦 Public callers' uploads: {uploads.public_upload_base()}/<caller>/", file=sys.stderr)
+    if (_cache_problem := querycache.public_problem()):
+        print(f"⚠️ {_cache_problem}", file=sys.stderr)
 
     QUERY_WORKER = WarmWorker(SETUP_SQL, EXTRA_EXTENSIONS)
     QUERY_WORKER.start()

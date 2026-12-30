@@ -16,7 +16,19 @@ deployment's tile prefix, so that one rule covers every deployment sharing the
 bucket. Objects are named by content hash and the token names are the same on
 those deployments, so sharing the prefix is harmless.
 
-Keys:
+Public callers elsewhere (#689). PUBLIC_UPLOAD_BASE, for example
+s3://public-output/uploads, moves the uploads of public callers (not private,
+tiles/store.py) out of the private bucket. They are written and read
+anonymously on the default S3 endpoint, at
+
+    <PUBLIC_UPLOAD_BASE>/<caller>/<64 random hex characters>.parquet
+
+Such a bucket accepts anyone's writes, so the name must not be computable: with
+the content hash, anyone holding the same file could overwrite it. The same file
+uploaded twice is therefore stored twice. Use it only for a bucket that cannot
+be listed. Uploads made before the setting stay readable where they are.
+
+Keys (private uploads):
 - Writing uses the tile key (TILE_WRITE_*), on a connection that holds only that
   key, scoped to UPLOAD_BASE, and that runs no caller SQL. It reads only a
   parquet file the server itself wrote.
@@ -44,13 +56,14 @@ A file with no geometry column is stored as it is.
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import tempfile
 
 import duckdb
 
 from dbconfig import connect_config, disable_persistent_secrets_sql, first_row, lock_down, memory_limit_sql, spill_sql
-from s3config import infer_use_ssl, sql_quote
+from s3config import default_s3_secret_sql, infer_use_ssl, sql_quote
 
 # A token name as it may appear in an object key (same rule as tiles/store.py).
 _CALLER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
@@ -89,6 +102,17 @@ def upload_base() -> str:
     if not bucket or bucket.startswith("public-"):
         return ""
     return f"s3://{bucket}/uploads"
+
+
+def public_upload_base() -> str:
+    """PUBLIC_UPLOAD_BASE: where public callers' uploads go, or '' when they go
+    where everyone's do."""
+    return os.environ.get("PUBLIC_UPLOAD_BASE", "").strip().rstrip("/")
+
+
+def _goes_public(caller: str) -> bool:
+    from tiles.store import is_public_caller
+    return bool(public_upload_base()) and is_public_caller(caller)
 
 
 def max_upload_bytes() -> int:
@@ -148,6 +172,9 @@ def _requested() -> bool:
 def problem() -> str | None:
     """Why uploads, asked for, cannot be offered; None if they can or are off.
     server.py refuses to start on a problem, as it does for the tile bucket."""
+    public = public_upload_base()
+    if "://" in public and not public.startswith("s3://"):
+        return f"PUBLIC_UPLOAD_BASE must be an s3:// path, not {public!r}"
     if not _requested():
         return None
     base = upload_base()
@@ -171,7 +198,12 @@ def problem() -> str | None:
 
 
 def enabled() -> bool:
+    """Whether the private upload store is offered."""
     return _requested() and problem() is None
+
+
+def enabled_for(caller: str) -> bool:
+    return problem() is None if _goes_public(caller) else enabled()
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +244,14 @@ def _writer_connection(workdir: str) -> duckdb.DuckDBPyConnection:
             base + "/",
         ))
     lock_down(con, extra_dirs=(workdir, base))
+    return con
+
+
+def _public_writer_connection(workdir: str) -> duckdb.DuckDBPyConnection:
+    """For writing PUBLIC_UPLOAD_BASE: no server key, the default S3 secret only."""
+    con = _connection(("httpfs",), ())
+    con.sql(default_s3_secret_sql())
+    lock_down(con, extra_dirs=(workdir, public_upload_base()))
     return con
 
 
@@ -335,7 +375,7 @@ def store_upload(caller: str, data: bytes) -> dict:
 
     Raises UploadError for a refused upload.
     """
-    if not enabled():
+    if not enabled_for(caller):
         raise UploadError("Uploads are not offered on this server.", status=404)
     if not caller or not _CALLER.fullmatch(caller):
         raise UploadError("Uploads need a named token.", status=403)
@@ -344,16 +384,19 @@ def store_upload(caller: str, data: bytes) -> dict:
     if len(data) > max_upload_bytes():
         raise UploadError(f"The upload is larger than {max_upload_bytes()} bytes.", status=413)
     fmt = detect_format(data)
-    digest = hashlib.sha256(data).hexdigest()
-    path = f"{caller_prefix(caller)}{digest}.parquet"
+    public = _goes_public(caller)
+    if public:
+        path = f"{public_upload_base()}/{caller}/{secrets.token_hex(32)}.parquet"
+    else:
+        path = f"{caller_prefix(caller)}{hashlib.sha256(data).hexdigest()}.parquet"
     if "://" not in path:
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
     workdir = tempfile.mkdtemp(prefix="upload-")
     try:
-        writer = _writer_connection(workdir)
+        writer = _public_writer_connection(workdir) if public else _writer_connection(workdir)
         try:
-            if _exists(writer, path):
+            if not public and _exists(writer, path):
                 return {**_describe(writer, path), "existed": True}
             src = os.path.join(workdir, "src." + ("parquet" if fmt == "parquet" else "geojson"))
             out = os.path.join(workdir, "out.parquet")
