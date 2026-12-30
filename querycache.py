@@ -207,13 +207,14 @@ def is_read_only(sql: str) -> bool:
 
 
 def _owner(sql: str, caller: str) -> str:
-    """The caller's name when the result may hold that caller's private data."""
+    """The caller's name for a private caller, or when the result may hold that
+    caller's uploads."""
     if not caller:
         return ""
-    from tiles.store import has_grants
+    from tiles.store import is_private_caller
     import uploads
     upload_base = uploads.upload_base()
-    if has_grants(caller) or (upload_base and upload_base in sql):
+    if is_private_caller(caller) or (upload_base and upload_base in sql):
         return caller
     return ""
 

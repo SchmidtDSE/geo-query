@@ -49,6 +49,18 @@ def test_store_for_bucket_prefix(monkeypatch):
     assert "SCOPE 's3://private-tiles-x/exports/app'" in store.secret_sql()
 
 
+def test_store_for_listed_caller_without_a_grant(monkeypatch):
+    for name in ("TILE_STORES", "S3_SOURCES", "S3_SOURCES_PRIVATE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TILE_BUCKET_PRIVATE", "1")
+    monkeypatch.setenv("TILE_BUCKET_BASE", "s3://private-tiles-x/prod")
+    monkeypatch.setenv("TILE_WRITE_KEY_ID", "k")
+    monkeypatch.setenv("TILE_WRITE_SECRET", "s")
+    monkeypatch.setenv("PRIVATE_CALLERS", "app")
+    assert exports.store_for("app").base == "s3://private-tiles-x/exports/app"
+    assert exports.store_for("other") is None
+
+
 def test_no_store_for_public_caller(monkeypatch):
     monkeypatch.delenv("TILE_STORES", raising=False)
     monkeypatch.delenv("TILE_BUCKET_PRIVATE", raising=False)

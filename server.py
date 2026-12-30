@@ -589,8 +589,8 @@ def _export_slug(title: str) -> str:
 
 
 def _caller_has_private_data(caller: str) -> bool:
-    """True for a caller granted private sources or given a private tile
-    store, or whose store cannot be resolved."""
+    """True for a caller listed in PRIVATE_CALLERS, granted private sources or
+    given a private tile store, or whose store cannot be resolved."""
     try:
         if store_for_caller(caller).private:
             return True
@@ -620,8 +620,8 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     private = _caller_has_private_data(caller)
     store = exports.store_for(caller) if private else None
     if private and store is None:
-        return ("SQL Error: exports are not available for this app: it reads private data, "
-                "and no private store is configured for it. Show the results in the chat, "
+        return ("SQL Error: exports are not available for this app: it is a private app or "
+                "reads private data, and no private store is configured for it. Show the results in the chat, "
                 "or point the user to the app's download buttons if it has them.")
     fmt = (format or "csv").strip().lower()
     if fmt not in _EXPORT_FORMATS:
@@ -756,7 +756,8 @@ from tiles.db import (
     store_writer_connection,
 )
 from tiles import integrity
-from tiles.store import TileStoreError, keyed, public_store, store_for_caller, tile_bucket_problem
+from tiles.store import (TileStoreError, keyed, private_callers, public_store, store_for_caller,
+                         tile_bucket_problem, unknown_private_callers)
 from tiles.pyramid import (
     MVT_LAYER_NAME,
     _public_base_url,
@@ -1544,6 +1545,11 @@ if __name__ == "__main__":
               + ("; /tiles is public" if _PUBLIC_TILES else ""), file=sys.stderr)
     else:
         print("🔓 Auth disabled (no MCP_AUTH_TOKENS_DIR or MCP_AUTH_TOKEN)", file=sys.stderr)
+    if private_callers():
+        print(f"🔏 Private callers: {', '.join(sorted(private_callers()))}", file=sys.stderr)
+    if (_unknown := unknown_private_callers(_tokens)):
+        print(f"⚠️ PRIVATE_CALLERS names no loaded token: {', '.join(_unknown)}. An app whose "
+              "token has another name is treated as public", file=sys.stderr)
     print(_describe_transport_security(_TRANSPORT_SECURITY), file=sys.stderr)
     print(f"📦 Uploads: {uploads.upload_base()}/<caller>/" if uploads.enabled()
           else "📦 Uploads off (no UPLOAD_READ_KEY_ID)", file=sys.stderr)

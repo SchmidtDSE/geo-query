@@ -15,7 +15,8 @@ from auth import CALLER_TOKEN
 from tiles.db import build_tile_connection, store_marker_connection, store_writer_connection
 from tiles.endpoint import serve_metadata, serve_tile
 from tiles.pyramid import build_hex_tiles, prepare_hex_tiles
-from tiles.store import (TileStoreError, private_store, public_store, store_for_caller,
+from tiles.store import (TileStoreError, is_private_caller, private_store, public_store,
+                         store_for_caller, unknown_private_callers,
                          store_for_namespace, tile_bucket_problem)
 
 GRANT = {
@@ -211,6 +212,36 @@ class TestPrivateTileBucket:
     def test_ungranted_caller_gets_no_prefix(self, s3_bucket):
         assert store_for_caller("app-b") == public_store()
         assert store_for_namespace("hex-app-b") is None
+
+    def test_listed_caller_gets_a_prefix_without_a_grant(self, s3_bucket, monkeypatch):
+        """An app behind a login, with no granted source (#692)."""
+        monkeypatch.delenv("S3_SOURCES")
+        monkeypatch.setenv("PUBLIC_TILE_BASE", "s3://public-output")
+        monkeypatch.setenv("PRIVATE_CALLERS", " app-b, app-c ,")
+        store = store_for_caller("app-b")
+        assert store.owner == "app-b" and store.isolated
+        assert store.base == "s3://tiles-private/private/app-b"
+        assert store_for_namespace("hex-app-b") == store
+        assert store_for_caller("app-c").private
+        for public in ("app", "app-bc", "APP-B", ""):
+            assert not is_private_caller(public)
+            assert store_for_caller(public) == public_store()
+
+    @pytest.mark.parametrize("env", [{"TILE_BUCKET_PRIVATE": ""}, {"TILE_WRITE_KEY_ID": ""}])
+    def test_listed_caller_never_falls_back_to_the_public_store(self, s3_bucket, monkeypatch, env):
+        monkeypatch.setenv("PRIVATE_CALLERS", "app-b,bad/name")
+        with pytest.raises(TileStoreError):
+            store_for_caller("bad/name")
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        with pytest.raises(TileStoreError):
+            store_for_caller("app-b")
+
+    def test_unknown_listed_names_are_reported(self, monkeypatch):
+        monkeypatch.setenv("PRIVATE_CALLERS", "app-b,typo")
+        assert unknown_private_callers({"app-b": "t", "public": "t"}) == ["typo"]
+        monkeypatch.delenv("PRIVATE_CALLERS")
+        assert unknown_private_callers({"public": "t"}) == []
 
     def test_tile_stores_entry_wins(self, s3_bucket, monkeypatch):
         monkeypatch.setenv("TILE_STORES", json.dumps({"app-a": {"base": "s3://own/tiles"}}))
