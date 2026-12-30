@@ -48,6 +48,16 @@ spec:
         projected:
           defaultMode: 0440
           sources:
+          # The private-tiles write key, for TILE_STORES entries that live in
+          # that bucket (nature-policy-private). Scoped to each entry's base.
+          - secret:
+              name: rustfs-private-tiles-write
+              optional: true
+              items:
+              - key: TILE_WRITE_KEY_ID
+                path: private-tiles-write/key_id
+              - key: TILE_WRITE_SECRET
+                path: private-tiles-write/secret
           - secret:
               name: wallacea-s3-read
               optional: true
@@ -163,6 +173,19 @@ spec:
           value: "86400"
         - name: QUERY_CACHE_EPOCH
           value: "1"
+        # Private stores for callers with no granted sources, which get no
+        # automatic private/<caller> prefix. nature-policy-private reads only
+        # public data but its tiles and exports stay private. Its exports land
+        # under private/nature-policy-private/exports/, which needs its own
+        # 30-day expiry rule in the bucket (the bucket's rule covers exports/).
+        - name: TILE_STORES
+          value: >-
+            {"nature-policy-private": {
+            "base": "s3://private-tiles/private/nature-policy-private",
+            "endpoint": "rustfs-s3.boettiger-lab.svc.cluster.local:80",
+            "use_ssl": "false", "url_style": "path",
+            "key_id_file": "/etc/mcp-sources/private-tiles-write/key_id",
+            "secret_file": "/etc/mcp-sources/private-tiles-write/secret"}}
         - name: TILE_BUCKET_BASE
           value: "s3://private-tiles"
         - name: TILE_BUCKET_PRIVATE
