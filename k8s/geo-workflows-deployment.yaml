@@ -62,7 +62,7 @@ spec:
                     values: ["us-west"]
       containers:
       - name: server
-        image: ghcr.io/schmidtdse/geo-query:v0.25.0@sha256:5d3ff3f5c6e8ca283e75a87b4b188ba648cc80bb0e9ae6fcb98c8ac77800598d
+        image: ghcr.io/schmidtdse/geo-query:v0.26.0@sha256:00dee20ace4ca6cbcda078e6a2975afc28ee4a5f148cda659fef7255d79d5def
         imagePullPolicy: IfNotPresent
         env:
         # Release identity is supplied HERE, not baked into the image (#413). The
@@ -73,7 +73,7 @@ spec:
         # the image's own value is the commit it was built from, which stays correct
         # through a retag.
         - name: APP_VERSION
-          value: "v0.25.0"
+          value: "v0.26.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
@@ -105,6 +105,10 @@ spec:
         # The same for public callers' cached results (#689).
         - name: PUBLIC_QUERY_CACHE_BASE
           value: "s3://public-output/query-cache"
+        # Read every 30 s to check that the pod reaches storage (#675). While
+        # it does not, queries and uploads are refused at once.
+        - name: STORAGE_PROBE
+          value: "s3://public-data/stac/catalog.json"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY

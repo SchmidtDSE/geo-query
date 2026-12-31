@@ -11,8 +11,11 @@
 # - One proxy replica: two would each allow one query per pod, so two queries
 #   could land on the same pod.
 # - The proxy finds the pods through the headless Service below, which lists only
-#   Ready pods, and checks /readyz itself.
+#   Ready pods, and checks /storagez and /readyz itself.
 # - Timeouts sit above the clients' 10-minute MCP timeout.
+#
+# The /storagez checks need pods on v0.26.0 or later: roll the pods first, then
+# this proxy. With only some pods updated, it would send every call to those.
 #
 # Rollout, with the release that first carries QUERY_WORKERS (#552): apply this
 # file (proxy and its NetworkPolicy) and schmidtdse-networkpolicy.yaml (which
@@ -65,18 +68,36 @@ data:
       bind :8000
       option http-buffer-request
       acl is_query req.body -m reg "\"name\"[[:space:]]*:[[:space:]]*\"query\""
-      use_backend query_slots if is_query
-      default_backend other_calls
+      # Prefer pods that reach object storage (/storagez, #675). When none does,
+      # the storage is at fault and not a pod, so use every ready pod.
+      acl storage_ok nbsrv(query_slots) gt 0
+      use_backend query_slots if is_query storage_ok
+      use_backend query_slots_any if is_query
+      use_backend other_calls if storage_ok
+      default_backend other_calls_any
 
     # One query per pod: a call goes to an idle pod, or waits here for one.
     backend query_slots
       balance leastconn
-      option httpchk GET /readyz
+      option httpchk GET /storagez
       default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1
       server-template mcp 16 duckdb-mcp-pods.schmidtdse.svc.cluster.local:8000
 
     # Calls that do not take a query slot.
     backend other_calls
+      balance leastconn
+      option httpchk GET /storagez
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none
+      server-template mcp 16 duckdb-mcp-pods.schmidtdse.svc.cluster.local:8000
+
+    # The same two, for when no pod reaches storage.
+    backend query_slots_any
+      balance leastconn
+      option httpchk GET /readyz
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1
+      server-template mcp 16 duckdb-mcp-pods.schmidtdse.svc.cluster.local:8000
+
+    backend other_calls_any
       balance leastconn
       option httpchk GET /readyz
       default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none
@@ -98,7 +119,7 @@ spec:
         app: duckdb-mcp-proxy
       annotations:
         # Bump to roll the proxy after changing the ConfigMap.
-        duckdb-mcp-proxy/config-rev: "1"
+        duckdb-mcp-proxy/config-rev: "2"
     spec:
       automountServiceAccountToken: false
       securityContext:
