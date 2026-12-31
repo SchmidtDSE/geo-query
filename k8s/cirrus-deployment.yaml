@@ -66,11 +66,11 @@ spec:
         # The current release, the same digest prod pins (k8s/deployment.yaml).
         # Pinned by digest so both replicas converge on one build. APP_VERSION
         # below must match the tag; CI checks it.
-        image: ghcr.io/schmidtdse/geo-query:v0.23.0@sha256:04e53d0aba0da0858d5fe459dbfaa55c16c51188fbd31d4e09d3d27de8ece0d1
+        image: ghcr.io/schmidtdse/geo-query:v0.25.0@sha256:5d3ff3f5c6e8ca283e75a87b4b188ba648cc80bb0e9ae6fcb98c8ac77800598d
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.23.0"
+          value: "v0.25.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
