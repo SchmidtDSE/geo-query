@@ -285,6 +285,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # -------------------------------------------------------------------------
 from s3config import granted_credentials, rewrite_sql_hrefs, unavailable_source_error
 import querycache
+import storagehealth
 import uploads
 import writecheck
 import exports
@@ -462,6 +463,13 @@ async def _query_tool(
     sql_query = _absent(sql) or _absent(sql_query)
     if not sql_query:
         return "SQL Error: no query provided — pass the SQL as `sql`."
+    # A pod whose network cannot reach storage would hold the query until the
+    # client gives up (#675).
+    if (storagehealth.HEALTH.failing()
+            and storagehealth.reads_default_store(sql_query, s3_endpoint, s3_scope)
+            and await anyio.to_thread.run_sync(storagehealth.HEALTH.cannot_reach)):
+        print(f"⏱️ Query done [{CALLER.get()}] refused: storage unreachable", file=sys.stderr)
+        return storagehealth.QUERY_MESSAGE
     # A recent identical read-only query answers at once, without a slot (#618),
     # unless a file it reads has changed since (#620).
     key_args = dict(s3_key=s3_key, s3_secret=s3_secret, s3_endpoint=s3_endpoint,
@@ -1406,9 +1414,10 @@ _PUBLIC_TILES = os.environ.get("MCP_AUTH_PUBLIC_TILES", "").strip().lower() in (
 
 class _BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        # /healthz and /readyz must remain reachable to the kubelet probes even with auth on;
+        # /healthz and /readyz must remain reachable to the kubelet probes even with auth on,
+        # and /storagez to the proxy's health check;
         # /version is deliberately public too (version discovery is the whole point).
-        if request.url.path in ("/healthz", "/readyz", "/version"):
+        if request.url.path in ("/healthz", "/readyz", "/storagez", "/version"):
             return await call_next(request)
         auth = request.headers.get("Authorization", "")
         supplied = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
@@ -1478,8 +1487,20 @@ async def _put_upload(request):
             return JSONResponse({"error": f"The upload is larger than {cap} bytes."}, status_code=413)
         chunks.append(chunk)
     caller = CALLER_TOKEN.get()
+    if (storagehealth.HEALTH.failing()
+            and await anyio.to_thread.run_sync(storagehealth.HEALTH.cannot_reach)):
+        return JSONResponse({"error": storagehealth.UPLOAD_MESSAGE}, status_code=503)
+    limit = uploads.time_limit()
     try:
-        result = await anyio.to_thread.run_sync(uploads.store_upload, caller, b"".join(chunks))
+        # Past the limit the caller gets a 503 and can try again, on another pod
+        # if this one is at fault (#675). The thread ends on its own.
+        with anyio.fail_after(limit):
+            result = await anyio.to_thread.run_sync(
+                uploads.store_upload, caller, b"".join(chunks), abandon_on_cancel=True)
+    except TimeoutError:
+        print(f"⚠️ upload [{CALLER.get()}] stopped after {limit:g}s, bytes={size}", file=sys.stderr)
+        return JSONResponse({"error": f"The upload was not stored within {limit:g} seconds. "
+                                      "Try it again."}, status_code=503)
     except uploads.UploadError as e:
         return JSONResponse({"error": str(e)}, status_code=e.status)
     print(f"📦 upload [{CALLER.get()}] {result['path']} rows={result['rows']} "
@@ -1501,6 +1522,15 @@ async def _readyz(_request):
     # memory or spill pressure: with one query per pod in its own worker (#551),
     # there is nothing to protect by turning queries away.
     return JSONResponse({"ok": True, "version": APP_VERSION})
+
+
+async def _storagez(_request):
+    # Whether this pod reaches object storage (#675): the last result of the
+    # background check, with no I/O here. For the proxy's health check, never for
+    # a Kubernetes probe: a storage outage would take out every pod at once.
+    # Always 200 when STORAGE_PROBE is unset.
+    ok = not storagehealth.HEALTH.failing()
+    return JSONResponse({"ok": ok}, status_code=200 if ok else 503)
 
 
 async def _version(_request):
@@ -1528,6 +1558,7 @@ if __name__ == "__main__":
     mount_tiles(app)
     app.add_route("/healthz", _healthz, methods=["GET"])
     app.add_route("/readyz", _readyz, methods=["GET"])
+    app.add_route("/storagez", _storagez, methods=["GET"])
     app.add_route("/version", _version, methods=["GET"])
     app.add_route("/uploads", _put_upload, methods=["PUT"])
     app.add_route("/exports/{owner}/{name}", _get_export, methods=["GET"])
@@ -1565,6 +1596,8 @@ if __name__ == "__main__":
 
     print("🚀 Starting DuckDB MCP Server...", file=sys.stderr)
     _start_memory_log()
+    print("🩺 Storage check on" if storagehealth.HEALTH.start()
+          else "🩺 Storage check off (no STORAGE_PROBE)", file=sys.stderr)
     uvicorn.run(
         app,
         host="0.0.0.0",
