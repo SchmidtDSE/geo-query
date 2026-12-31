@@ -182,7 +182,7 @@ spec:
         # Apps behind a login that have no granted source (#692): their exports and
         # tiles go to the bucket above, served only to their own token. Token names.
         - name: PRIVATE_CALLERS
-          value: "bosl-high-seas-private,coasts"
+          value: "bosl-high-seas-private,coasts,nature-policy-private"
         # Keyed tileset names (#594): tile URLs cannot be computed from the SQL.
         # Optional, so a namespace without the Secret starts with plain names.
         - name: TILE_NAME_KEY
