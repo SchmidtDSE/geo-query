@@ -96,6 +96,10 @@ spec:
         - name: PUBLIC_TILE_BASE
           value: "s3://public-output"
         # The same for public callers' uploads and cached results (#689).
+        # Read every 30 s to check that the pod reaches storage (#675). /storagez
+        # reports the result and the proxy routes on it.
+        - name: STORAGE_PROBE
+          value: "s3://public-data/stac/catalog.json"
         - name: PUBLIC_UPLOAD_BASE
           value: "s3://public-output/uploads"
         - name: PUBLIC_QUERY_CACHE_BASE

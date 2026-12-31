@@ -275,6 +275,27 @@ class TestRoute:
         r = client.put("/uploads", content=geojson(POINT), headers={"Authorization": "Bearer tok-a"})
         assert r.status_code == 413
 
+    def test_a_stalled_store_ends_in_503(self, client, monkeypatch):
+        import threading
+        import time
+        release = threading.Event()
+        monkeypatch.setenv("UPLOAD_TIME_LIMIT", "0.2")
+        monkeypatch.setattr(uploads, "store_upload", lambda *a: release.wait(5))
+        t = time.monotonic()
+        r = client.put("/uploads", content=geojson(POINT), headers={"Authorization": "Bearer tok-a"})
+        waited = time.monotonic() - t
+        release.set()
+        assert r.status_code == 503 and "Try it again" in r.json()["error"]
+        assert waited < 3
+
+    def test_refused_while_storage_is_unreachable(self, client, monkeypatch):
+        import server
+        health = server.storagehealth.HEALTH
+        monkeypatch.setattr(health, "_failing", True)
+        monkeypatch.setattr(health, "check", lambda: False)
+        r = client.put("/uploads", content=geojson(POINT), headers={"Authorization": "Bearer tok-a"})
+        assert r.status_code == 503
+
 
 class TestExists:
     """On S3, glob() of an exact path returns it even when it does not exist

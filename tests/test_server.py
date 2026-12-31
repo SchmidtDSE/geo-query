@@ -1096,12 +1096,13 @@ class TestHealthz:
     Replaces a TCP-only probe so a wedged uvicorn event loop fails fast."""
 
     def _build_app(self, with_auth_middleware=False):
-        from server import mcp, _healthz, _readyz, _version, _BearerAuthMiddleware, mount_tiles
+        from server import mcp, _healthz, _readyz, _storagez, _version, _BearerAuthMiddleware, mount_tiles
         app = mcp.streamable_http_app()
         app.router.redirect_slashes = False
         mount_tiles(app)
         app.add_route("/healthz", _healthz, methods=["GET"])
         app.add_route("/readyz", _readyz, methods=["GET"])
+        app.add_route("/storagez", _storagez, methods=["GET"])
         app.add_route("/version", _version, methods=["GET"])
         if with_auth_middleware:
             app.add_middleware(_BearerAuthMiddleware)
@@ -1122,6 +1123,29 @@ class TestHealthz:
         monkeypatch.setattr(server, "_MCP_AUTH_TOKEN", "test-token")
         client = TestClient(self._build_app(with_auth_middleware=True))
         assert client.get("/readyz").status_code == 200
+
+    def test_storagez_reports_the_last_check_without_auth(self, monkeypatch):
+        """/storagez is the proxy's check, not a kubelet probe (#675)."""
+        import server
+        from starlette.testclient import TestClient
+        monkeypatch.setattr(server, "_MCP_AUTH_TOKEN", "test-token")
+        client = TestClient(self._build_app(with_auth_middleware=True))
+        assert client.get("/storagez").status_code == 200
+        monkeypatch.setattr(server.storagehealth.HEALTH, "_failing", True)
+        assert client.get("/storagez").status_code == 503
+        assert client.get("/readyz").status_code == 200
+
+    def test_query_refused_while_storage_is_unreachable(self, monkeypatch):
+        import anyio
+        import server
+        health = server.storagehealth.HEALTH
+        monkeypatch.setattr(health, "_failing", True)
+        monkeypatch.setattr(health, "check", lambda: False)
+        monkeypatch.setattr(server, "query", lambda *a, **k: "ran")
+        ask = lambda sql: anyio.run(server._query_tool, sql)
+        remote = "SELECT * FROM read_parquet('s3://public-x/a.parquet')"
+        assert ask(remote) == server.storagehealth.QUERY_MESSAGE
+        assert ask("SELECT 1") == "ran"
 
     def test_healthz_route_registered(self):
         """After app construction, /healthz appears in the route table."""

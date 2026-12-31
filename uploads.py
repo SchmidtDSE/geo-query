@@ -124,6 +124,15 @@ def max_upload_bytes() -> int:
         return _DEFAULT_MAX_BYTES
 
 
+def time_limit() -> float:
+    """Seconds the server waits for store_upload before it answers 503 (#675)."""
+    try:
+        value = float(os.environ.get("UPLOAD_TIME_LIMIT", "") or 180)
+        return value if value > 0 else 180.0
+    except ValueError:
+        return 180.0
+
+
 def _endpoint() -> str:
     return os.environ.get("TILE_WRITE_ENDPOINT", "").strip()
 

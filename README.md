@@ -208,6 +208,14 @@ The deployment:
 - Includes `/healthz` (liveness) and `/readyz` (readiness) probes for safe
   rollouts.
 
+### Storage check
+
+A pod can be healthy while its network is not. On 2026-12-29 one node dropped packets over about 1.2 KB: health checks passed, and every query and upload sent to its pod hung until the client gave up (#675). With `STORAGE_PROBE` set, each pod reads the objects it names every 30 s, with a request and a reply large enough to need full-size packets. Any HTTP answer counts as reached.
+
+- **`/storagez`** reports the last result: 200, or 503 after three failures in a row (one, for a pod that has never reached storage). One success clears it. The route does no I/O.
+- **The proxy** sends requests only to pods that pass `/storagez`. When none does, it uses every pod that passes `/readyz`, so a storage outage does not take the server down. Do not use `/storagez` as a Kubernetes probe: an outage would remove every pod at once.
+- **A failing pod** that still gets a query or upload needing the default store checks once more and, if that fails, answers at once with an error that says to try again.
+
 ### Releases and production rollouts
 
 Application code is **baked into the image** (`COPY . /app` in the `Dockerfile`); pods no longer `git clone` at startup. CI (`.github/workflows/docker.yml`) builds on every push to `main` and on `vX.Y.Z` tags:
@@ -293,6 +301,8 @@ pytest --cov=. tests/
 - `PUBLIC_TILE_BASE` - where tiles of public data go when that is not `TILE_BUCKET_BASE`, for example `s3://public-output` (see [Public tiles outside the private bucket](#public-tiles-outside-the-private-bucket))
 - `PUBLIC_UPLOAD_BASE` - where public callers' uploads go when that is not the private tile bucket, for example `s3://public-output/uploads` (see [Uploaded tables](#uploaded-tables))
 - `PUBLIC_QUERY_CACHE_BASE` - where public callers' cached results go, for example `s3://public-output/query-cache`, or `off` for none (see [Repeated queries](#repeated-queries)). Needs `TILE_NAME_KEY`
+- `STORAGE_PROBE` - one or more objects, comma separated, that each pod reads every 30 s to check that it reaches storage, for example `s3://public-data/stac/catalog.json` (see [Storage check](#storage-check)). Unset turns the check off
+- `UPLOAD_TIME_LIMIT` - seconds an upload may take before the server answers 503 (default 180)
 - `TILE_VERIFY_SECONDS` - how long a public tile file is served before its ETag is checked again (default 60)
 - `TILE_WRITE_KEY_ID`, `TILE_WRITE_SECRET` - a key that writes only the tile bucket, for private replicas (see [Private hex tiles](#private-hex-tiles)); `TILE_WRITE_ENDPOINT` and `TILE_WRITE_USE_SSL` set its endpoint when it is not the default one
 - `TILE_BUCKET_PRIVATE` - set to `1` when `TILE_BUCKET_BASE` is a private bucket (see [A private tile bucket](#a-private-tile-bucket))
@@ -475,7 +485,7 @@ The trade-off: one server process holds every granted key. Caller SQL cannot rea
 
 ### Authentication
 
-Every route except `/healthz`, `/readyz` and `/version` needs `Authorization: Bearer <token>`.
+Every route except `/healthz`, `/readyz`, `/storagez` and `/version` needs `Authorization: Bearer <token>`.
 Deployments that set `MCP_AUTH_PUBLIC_TILES=true` also serve `GET /tiles/...` without
 a token, since the tile pyramids sit in a public bucket and browsers fetch them
 directly. Private replicas leave it off.
