@@ -99,8 +99,7 @@ WHERE sci_name = 'Rana draytonii'
 A GeoParquet file has one row per feature and a geometry column (`geom`, `geometry`
 or `SHAPE`) that the server drops from output. Read feature attributes from it (names,
 ids, measured area or length); do spatial work on the hex asset. Select only the
-columns you need, not `SELECT *`. For coordinates use `h3_cell_to_lat` /
-`h3_cell_to_lng` on the hex (H3 guide).
+columns you need, not `SELECT *`.
 
 ## 6. Apostrophes in string literals
 <!-- prov: issue=unrecorded models=unrecorded added=2026-06-24 cell=tpl-tates-hell-acres tier=core -->
@@ -146,7 +145,7 @@ distinct cells, or `cover_frac` per H3 guide Problem 2), never a sum of an attri
 area column, which double-counts overlaps. Take a ratio's numerator and denominator
 from the same cells: `SEMI JOIN` the numerator to the denominator's cells. For the conserved or overlaid **share**,
 weight by the coverage fraction — area for polygons and rasters, length for lines —
-inside the same `SUM()` as the measure. (See the overlay rules in the H3 guide.)
+inside the same `SUM()` as the measure.
 
 ## 9. When a no-data filter drops a material share of the data, say so
 <!-- prov: issue=#359,#563 models=deepseek-v4-flash added=2026-11-28 cell=instance-only:streamorder-use-nhdplus-hr-not-base-nhd tier=core -->
