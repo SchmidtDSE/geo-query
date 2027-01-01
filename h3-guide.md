@@ -9,7 +9,7 @@ If a dataset has only a GeoParquet and no hex asset, **say so** rather than fall
 **A person is waiting.** Aim to answer within about two minutes: pick one method, run it once, and answer. Don't recompute the same number another way unless asked. The two minutes don't cover choosing the dataset: read the metadata of each candidate collection the question names before you pick. **The native-resolution hex result is authoritative:** do not re-verify it with other resolutions, attribute area columns or polygon geometry unless the user asks.
 
 ## Percent of A that is B
-<!-- prov: issue=#563,#589,#431,#609 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning,deepseek,glm-5.3,qwen4,mimo added=2026-12-04 cell=car-31-ace-wetland-presence,tpl-almanac-co-wui-share,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
+<!-- prov: issue=#563,#589,#431,#609,#669 models=qwen3.6-35b-a3b,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning,deepseek,glm-5.3,qwen4,mimo added=2026-12-31 cell=tpl-padus-gap12-forest-share-by-state,orig-highseas-protected,orig-land-pa-oecm,car-31-ace-wetland-presence,tpl-almanac-co-wui-share,tplca-ace-biorank5-in-wcb,car-26-gde,car-32-network-burned-decade,glob-gabon-forest-protected,glob-glwd-ramsar,orig-ecoregions-17pct,wet-mangrove-protected-pct,orig-ocean-pa-oecm tier=core -->
 
 **One recipe for every share or overlap.** Read each layer's native resolution from its STAC: `h8`/`h9` columns on a res-10 asset are parent keys, not its cells. Put A's native cell column in `<A cell>` and B's in `<B cell>`; when they are the same column, the roll-up step changes nothing. Give each cell one fraction per layer: `MAX(cover_frac)` whenever the layer has a `cover_frac` column (its edge cells are only partly inside, e.g. WDPA, Almanac sites); a `hex-weights` asset → `w1 + w2`; presence = 1 only for a layer with neither. Then:
 
@@ -27,7 +27,9 @@ SELECT 100 * SUM(a.fa * COALESCE(u.b_km2, 0))
 FROM a LEFT JOIN b_up u USING (a_cell, h0);
 ```
 
-B's fraction is a share of B's own cell, so it reaches A's cell only through `b_up`: first one value per B cell, then its area summed to A's cell. Never put `MAX`, `AVG`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on a coarser column in B's file, and never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN`, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `100 − pct`, never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
+B's fraction is a share of B's own cell, so it reaches A's cell only through `b_up`: first one value per B cell, then its area summed to A's cell. As a fraction of A's cell that is `b_km2 / h3_cell_area(a_cell, 'km^2')`: divide by the whole parent cell, because a child with no row counts as 0. Never put `MAX`, `AVG`, `LEAST(SUM)`, `DISTINCT` or `EXISTS` on a coarser column in B's file, and never join a res-10 layer on its `h8` column. The denominator comes from A alone: `LEFT JOIN`, never an inner join, and put any region mask in `a` so the numerator stays inside A's cells. The share of A outside B is `100 − pct`, never a `= 0` or `> 0` test. A ratio of cell counts is not an area share.
+
+**The overlap of two layers comes from their native cells.** A rollup asset (`rollup-h8`) gives each layer's area in a coarse cell, not where in the cell it lies, so two rollups cannot show how much the layers overlap. Use a rollup for one layer's area or share; for two layers, join the native hex assets, even though that takes longer.
 
 - **A per-cell area instead of a fraction** (e.g. a class-area column): `fa` is that area in km² divided by `h3_cell_area(<A cell>, 'km^2')`.
 - **A share per group of A:** add the group column to `a` and `GROUP BY` it in the final `SELECT`.
@@ -36,13 +38,9 @@ B's fraction is a share of B's own cell, so it reaches A's cell only through `b_
 ## The H3 Data Model
 <!-- prov: issue=#92,#93,#549 models=unrecorded added=2026-04-21 cell=background tier=core -->
 
-All datasets are already stored as H3 hex parquet — no conversion is needed.
-
 **Vector datasets** (protected areas, districts, parcels) have one row per (feature, hex cell): a protected area covering 500 cells has 500 rows, all sharing its `_cng_fid` (the feature id on every vector hex dataset) and its feature-level attributes. Some also carry `cover_frac`, the share of each cell's area inside the feature.
 
 **Raster datasets** (land cover, carbon, population, elevation) hold one value per H3 cell at their native resolution, reduced when the asset was built; the STAC description names the reducer. These datasets have no `_cng_fid`. Categorical rasters may also ship a `*-hex-fractions` asset with one row per class per cell (Problem 3).
-
-All spatial operations are hex joins — two datasets overlap wherever their hex IDs match.
 
 ## Resolution Direction
 <!-- prov: issue=#45 models=unrecorded added=2026-04-06 cell=background tier=core -->
@@ -54,7 +52,7 @@ All spatial operations are hex joins — two datasets overlap wherever their hex
 
 - Always report **areas** (km², acres, etc.), never raw hex counts
 - `APPROX_COUNT_DISTINCT(hN)` (~1–2% error) only for global totals over millions of cells. Per group (state, class, county) with under ~1M cells each, use `COUNT(DISTINCT hN)`: the approximate count's error reaches +30% per group.
-- **Never SUM a feature's area or length column over hex rows** (ACRES, GIS_Acres, area_ha, `length_*`): the feature's total repeats on every cell it covers. For a feature's own total, sum it over `DISTINCT _cng_fid` (optimization rule 8). For the area covered by overlapping features, count each cell once: weight it by `cover_frac` where the dataset has one (Problem 2), otherwise distinct cells × cell area.
+- **Never SUM a feature's area or length column over hex rows** (ACRES, GIS_Acres, area_ha, `length_*`): the feature's total repeats on every cell it covers. For a feature's own total, sum it over `DISTINCT _cng_fid` (optimization rule 8). For the area covered by overlapping features, see Problem 2.
 
 ## Area Conversion
 <!-- prov: issue=#163,#259,#288,#563 models=gemma,qwen3,qwen3-small,deepseek-v4-flash added=2026-11-28 cell=units-acres,cell-count-units,carbon-cell-is-total tier=core -->
@@ -139,7 +137,7 @@ SEMI JOIN read_parquet('<area hex>') a ON a.h8 = n.h8 AND a.h0 = n.h0;
 ## Joining Different Resolutions
 <!-- prov: issue=#45,#312,#350,#563 models=claude-sonnet-5,glm-5.2,kimi-k3,qwen,gemma,gemma-small,gpt-oss,qwen3-small,nemotron-3.5-lightning added=2026-11-28 cell=h8-h9-join,h3-rollup-mean-not-max-res8,h3-rollup-mean-not-max-res9,car-31-ace-wetland-presence,tplca-ace-biorank5-in-wcb,tpl-almanac-co-wui-share tier=core -->
 
-**For shares and overlaps, use *Percent of A that is B* at the finer layer's native resolution.** Convert a finer layer up to a coarser column only to report a total (`SUM`) or a per-cell attribute (`AVG`) at that resolution; a coverage fraction rolls up as the mean over the parent's child cells. Never look for child columns on the coarser dataset.
+**For shares and overlaps, use *Percent of A that is B* at the finer layer's native resolution.** Convert a finer layer up to a coarser column only to report a total (`SUM`) or a per-cell attribute (`AVG`) at that resolution; a coverage fraction rolls up by area, as in that recipe's `b_up`. Never look for child columns on the coarser dataset.
 
 ### Step 1: Check for pre-computed parent columns (preferred)
 <!-- prov: issue=#45 models=unrecorded added=2026-04-06 cell=h8-h9-join tier=core -->
@@ -159,7 +157,7 @@ JOIN gebco_by_h6 g ON s.h6 = g.h6 AND s.h0 = g.h0
 ```
 
 ### Step 2: Fall back to h3_cell_to_parent() when no pre-computed column exists
-<!-- prov: issue=#35,#40,#430,#508,#537 models=deepseek-v4-flash,qwen3-small added=2026-06-24 cell=h8-h9-join,orig-ecoregions-17pct,glob-people-in-pas tier=core -->
+<!-- prov: issue=#35,#40,#430,#508,#537,#669 models=deepseek-v4-flash,qwen3-small,qwen4,deepseek added=2026-12-31 cell=h8-h9-join,orig-ecoregions-17pct,glob-people-in-pas,tplca-sgcn-amphib-range-gap12 tier=core -->
 
 Use `h3_cell_to_parent()` — not `h3_cell_to_children()` — when the pre-computed parent column is absent:
 
@@ -170,7 +168,7 @@ JOIN dataset_b b
     AND a.h0 = b.h0  -- include h0 when both sides have it
 ```
 
-Some datasets leave finer columns NULL for large features (e.g. IUCN ranges fill `h8` only for small ranges; larger ones stop at `h6` or `h5`). Use each feature's finest cell: join rows that have `h8` on `h8`, rows with NULL `h8` but a value in `h6` on `h3_cell_to_parent(other.h8, 6) = h6`, and so on. Joining every row on its coarsest column credits a whole parent cell to a feature that touches one child. For a dataset whose native resolution is 8 or 9, see *Feature coarser than the overlay layer* under Problem 3.
+Some datasets leave finer columns NULL for large features (e.g. IUCN ranges fill `h8` only for small ranges; larger ones stop at `h6` or `h5`). Use each feature's finest cell: join rows that have `h8` on `h8`, rows with NULL `h8` but a value in `h6` on `h3_cell_to_parent(other.h8, 6) = h6`, and so on. Joining every row on its coarsest column credits a whole parent cell to a feature that touches one child. For the **combined footprint** of several such features, take the distinct coarse cells, then add only the distinct fine cells whose parent is not among them (`ANTI JOIN` on the parent column), so ground covered at both resolutions counts once. For a dataset whose native resolution is 8 or 9, see *Feature coarser than the overlay layer* under Problem 3.
 
 ## Subsetting a dataset to a region (state, county, district)
 <!-- prov: issue=#322,#324,#325,#528 models=qwen,nimbus added=2026-07-15 cell=h0-not-a-boundary,region-subset-finest-shared-res,mask-to-state-not-unit-set tier=core -->
@@ -204,7 +202,7 @@ GROUP BY c.h8;
 ## Multiple Rows per Hex: Four Different Problems
 <!-- prov: issue=#92,#93 models=unrecorded added=2026-05-28 cell=background tier=core -->
 
-There are **four distinct reasons** a dataset can have multiple rows with the same `h8` value, and they require different fixes:
+Each cause has its own fix:
 
 ### Problem 1 — Tiling: same feature repeated across many hexes
 <!-- prov: issue=#92,#93,#98,#116 models=unrecorded added=2026-05-30 cell=dedup-protected-hexes,dedup-hexes-before-sum-population,dedup-landvote-id,count-distinct-ramsarid tier=core -->
@@ -379,8 +377,7 @@ JOIN read_parquet('<aoi_geoparquet>') rg ON rg._cng_fid = c.aoi_fid
 GROUP BY rg.<aoi_name> ORDER BY miles DESC;
 ```
 
-`ST_Length` returns degrees on these lon/lat GeoParquets; in the ratio the unit cancels. Geometry
-functions are for clipping lines to an AOI only; polygon areas and overlays stay on hex.
+`ST_Length` returns degrees on these lon/lat GeoParquets; in the ratio the unit cancels.
 
 **Read each geometry column name off the schema**: `geom` on the census layers, `geometry` on
 trails and seafloor-geomorphology, `SHAPE` on PAD-US and the WWF ecoregions. The two sides of
@@ -409,8 +406,6 @@ per_feature AS (        -- dedup length per feature; mean its cells' fractions
 SELECT 100 * SUM(len * frac) / SUM(len) AS pct_conserved
 FROM per_feature;
 ```
-
-  Weighting by `h3_cell_area` or `land_area_*` instead gives the conserved share of the *cells* the lines touch, weighted by how many features cross each.
 
 ### Diagnostic: check rows-per-hex before writing queries
 <!-- prov: issue=#3 models=unrecorded added=2026-05-28 cell=none tier=extra -->
