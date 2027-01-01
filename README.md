@@ -216,6 +216,10 @@ A pod can be healthy while its network is not. On 2026-12-29 one node dropped pa
 - **The proxy** sends requests only to pods that pass `/storagez`. When none does, it uses every pod that passes `/readyz`, so a storage outage does not take the server down. Do not use `/storagez` as a Kubernetes probe: an outage would remove every pod at once.
 - **A failing pod** that still gets a query or upload needing the default store checks once more and, if that fails, answers at once with an error that says to try again.
 
+### Node speed on NRP
+
+NRP nodes differ widely in speed, and a pod gets whatever its node has spare: one worldwide query took 134 s on one node and 517 s on another (#669). This is handled in the NRP manifests only, and the server has no part in it. A `node-speed` sidecar (`k8s/node_speed.py`) times the CPU every 2 minutes, and the proxy gives each pod a share of the queries to match. A slow pod still gets a query when no faster one is free. So far only dev runs it.
+
 ### Releases and production rollouts
 
 Application code is **baked into the image** (`COPY . /app` in the `Dockerfile`); pods no longer `git clone` at startup. CI (`.github/workflows/docker.yml`) builds on every push to `main` and on `vX.Y.Z` tags:

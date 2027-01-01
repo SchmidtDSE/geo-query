@@ -28,7 +28,6 @@ jobs:
       REPO: ghcr.io/schmidtdse/geo-query
       NS: biodiversity
       DEPLOY: dev-duckdb-mcp
-      CONTAINER: server
       HAS_CRED: ${{ secrets.NRP_DEPLOY_KUBECONFIG != '' }}
     steps:
       - name: Skip if no deploy credential
@@ -68,7 +67,8 @@ jobs:
         run: |
           img="$REPO:main@${{ steps.digest.outputs.digest }}"
           echo "Setting $DEPLOY -> $img"
-          kubectl -n "$NS" set image "deployment/$DEPLOY" "$CONTAINER=$img"
+          # Every container: the node-speed sidecar runs the same image.
+          kubectl -n "$NS" set image "deployment/$DEPLOY" "*=$img"
           # Poll to convergence with `get` only (no watch) — matches the SA's RBAC.
           for _ in $(seq 1 60); do
             gen=$(kubectl -n "$NS" get deploy "$DEPLOY" -o jsonpath='{.metadata.generation}')

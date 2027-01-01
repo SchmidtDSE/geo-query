@@ -175,7 +175,8 @@ spec:
           # NRP's "Ignored" bucket for utilization violations. Limits stay high so
           # legitimate large queries (~100 GiB memory, multi-CPU) can still burst.
           requests:
-            memory: 2Gi
+            # With the sidecar's 64Mi, the pod stays at NRP's 2 GiB exemption.
+            memory: 1984Mi
             cpu: 250m
           limits:
             memory: 160Gi
@@ -215,3 +216,26 @@ spec:
           periodSeconds: 30
           timeoutSeconds: 10
           failureThreshold: 6
+      # Times the CPU every 2 minutes so that the proxy sends queries to pods on
+      # fast nodes first (#669, item 14). NRP only: the server does not know about
+      # it. Same image as the server, so there is nothing more to pull;
+      # deploy-dev.yml updates both.
+      - name: node-speed
+        image: ghcr.io/schmidtdse/geo-query:main@sha256:2df578ffc7a4dce1d24722df0b9e7ed43ffa146001fadfe450905580264ef7e2
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-I", "/app/k8s/node_speed.py"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          # Half a second on 32 processes every 2 minutes: 0.13 cores on average.
+          requests:
+            memory: 64Mi
+            cpu: 50m
+          limits:
+            memory: 512Mi
+            cpu: 32
+        ports:
+        - containerPort: 8001

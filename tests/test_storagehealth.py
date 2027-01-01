@@ -146,7 +146,7 @@ def test_the_proxy_falls_back_when_no_pod_reaches_storage():
     with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            "k8s", "dev-proxy.yaml")) as f:
         text = f.read()
-    checks = dict(re.findall(r"backend (\w+)\n\s+balance leastconn\n\s+option httpchk GET (\S+)", text))
+    checks = dict(re.findall(r"backend (\w+)\n\s+balance \w+\n\s+option httpchk GET (\S+)", text))
     assert checks == {"query_slots": "/storagez", "other_calls": "/storagez",
                       "query_slots_any": "/readyz", "other_calls_any": "/readyz"}
     assert "default_backend other_calls_any" in text
