@@ -183,7 +183,7 @@ previous sha.
 
 **Manual fallback**, only when the automation is unavailable — `deploy-dev.yml` skips
 cleanly when `NRP_DEPLOY_KUBECONFIG` is unset, and that skip is the signal:
-`kubectl -n biodiversity set image deployment/dev-duckdb-mcp server=ghcr.io/schmidtdse/geo-query:main@sha256:<digest>`,
+`kubectl -n biodiversity set image deployment/dev-duckdb-mcp '*=ghcr.io/schmidtdse/geo-query:main@sha256:<digest>'`,
 then verify convergence.
 
 **`k8s/dev-deployment.yaml` is the shape of the Deployment, not a record of what dev is
