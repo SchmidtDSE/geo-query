@@ -555,7 +555,7 @@ def _inspect_user_sql(con: duckdb.DuckDBPyConnection, user_sql: str):
     is responsible for validating that an empty list is acceptable for the
     chosen aggregation (only agg="COUNT" supports it).
     """
-    columns = con.sql(f"SELECT * FROM ({user_sql}) LIMIT 0").columns
+    columns = con.sql(f"SELECT * FROM (\n{user_sql}\n) LIMIT 0").columns
     if not columns:
         raise ValueError("user SQL returned no columns")
     return columns[0], list(columns[1:])
@@ -737,7 +737,7 @@ def prepare_hex_tiles(
         # Read one cell from the user SQL and ask H3 what its resolution is.
         # Avoids forcing the LLM to invent a finest_res — the data already knows.
         probe = first_row(con.sql(
-            f'SELECT h3_get_resolution({_ident(h3_column)}) FROM ({sql}) LIMIT 1'
+            f'SELECT h3_get_resolution({_ident(h3_column)}) FROM (\n{sql}\n) LIMIT 1'
         ))
         if probe is None or probe[0] is None:
             raise ValueError(

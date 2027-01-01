@@ -30,6 +30,22 @@ def statement_types(sql: str) -> list[str]:
     return [str(s.type).rsplit(".", 1)[-1] for s in stmts]
 
 
+def strip_trailing_semicolon(sql: str) -> str:
+    """`sql` without the semicolon that ends its last statement, or anything
+    after it, so the SQL can be placed inside a subquery (#669). SQL with no
+    trailing semicolon comes back unchanged, which keeps its tileset name.
+    DuckDB's tokenizer finds it, so one inside a string or comment stays."""
+    raw = sql.encode("utf-8")  # token offsets count bytes
+    cut = None
+    for offset, kind in reversed(duckdb.tokenize(sql)):
+        if kind == duckdb.token_type.comment:
+            continue
+        if raw[offset:offset + 1] != b";":
+            break
+        cut = offset
+    return sql if cut is None else raw[:cut].decode("utf-8").rstrip()
+
+
 def query_writes_refused() -> bool:
     """QUERY_WRITES=refuse makes `query` refuse write statements. Read per call
     so tests and deployments can change it; default allow."""

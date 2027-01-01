@@ -925,6 +925,16 @@ class TestTileRouteMounted:
             assert "sql_query" not in schema["properties"], name
             assert "sql" in schema.get("required", []), name
 
+    def test_query_tool_accepts_an_https_endpoint(self, monkeypatch):
+        """`https://host` reaches the query as `host` (#669)."""
+        import anyio, server
+        seen = []
+        monkeypatch.setattr(server, "query",
+                            lambda sql, key, secret, endpoint, *a, **k: seen.append(endpoint) or "ok")
+        anyio.run(lambda: server._query_tool(
+            sql="SELECT 1", s3_endpoint="https://s3-west.nrp-nautilus.io"))
+        assert seen == ["s3-west.nrp-nautilus.io"]
+
     def test_query_tool_accepts_sql_query_alias(self):
         """query still accepts `sql_query`, the name it used to advertise, so
         older clients and prompts keep working (#321, #432)."""
@@ -1321,6 +1331,18 @@ class TestRegisterHexTilesAsync:
         assert "bounds" in result
         assert "value_stats" in result
         assert result["finest_res"] == 5
+
+    @pytest.mark.parametrize("ending", [";", " ;\n", "; -- done", " -- note"])
+    def test_sql_ending_is_tolerated(self, isolated_jobs, monkeypatch, ending):
+        """The SQL goes inside a subquery, where a trailing semicolon was a
+        parser error (#669). With it, the tileset is the same one."""
+        import server
+        monkeypatch.setattr(server, "_BUILD_INLINE_WAIT_SECONDS", 30.0)
+        sql = "SELECT h3_latlng_to_cell(37.8, -122.3, 5) AS h5, 1.0 AS val"
+        result = server.register_hex_tiles(sql=sql + ending, agg="AVG")
+        assert result["status"] == "done", result
+        if ";" in ending:
+            assert server.register_hex_tiles(sql=sql, agg="AVG")["hash"] == result["hash"]
 
     def test_slow_build_returns_running(self, isolated_jobs, monkeypatch):
         """If the build doesn't finish within the inline wait, the tool

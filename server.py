@@ -283,7 +283,7 @@ TOOL_INJECTED_CONTEXT = f"""
 # -------------------------------------------------------------------------
 # 4. ISOLATION ENGINE
 # -------------------------------------------------------------------------
-from s3config import granted_credentials, rewrite_sql_hrefs, unavailable_source_error
+from s3config import bare_endpoint, granted_credentials, rewrite_sql_hrefs, unavailable_source_error
 import querycache
 import storagehealth
 import uploads
@@ -457,6 +457,8 @@ async def _query_tool(
 ) -> CallToolResult | str:
     s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style = (
         _absent(v) for v in (s3_key, s3_secret, s3_endpoint, s3_scope, s3_region, s3_url_style))
+    # Before the cache key, so both spellings of an endpoint share one entry.
+    s3_endpoint = bare_endpoint(s3_endpoint)
     # Both SQL tools advertise `sql` and silently accept `sql_query`, the name
     # `query` used to advertise, so older clients and prompts keep working
     # (#321, #432). Whichever name arrives, run the query.
@@ -634,10 +636,11 @@ def export_results(sql: str, format: str = "csv", title: str = "", stop: threadi
     fmt = (format or "csv").strip().lower()
     if fmt not in _EXPORT_FORMATS:
         return f"SQL Error: format must be one of {', '.join(_EXPORT_FORMATS)}."
-    sql = (sql or "").strip().rstrip(";").strip()
+    sql = (sql or "").strip()
     refusal = writecheck.single_select_error(sql, "export_results")
     if refusal:
         return refusal
+    sql = writecheck.strip_trailing_semicolon(sql)
     ext, options = _EXPORT_FORMATS[fmt]
     name = f"{_export_slug(title)}-{_secrets.token_hex(8)}.{ext}"
     # Datasets' download terms are the app's to apply, from their STAC: the
@@ -1058,6 +1061,7 @@ def register_hex_tiles(
                or geotiff_read_error(sql) or unavailable_source_error(grantee, sql))
     if refusal:
         return {"status": "failed", "error": refusal.removeprefix("SQL Error: ")}
+    sql = writecheck.strip_trailing_semicolon(sql)
     # A fresh connection per call, closed on return (#519). The probes run the
     # caller's SQL (the finest_res probe runs its whole aggregation). They used to
     # run on the pod-lifetime tile connection, and a long-lived DuckDB instance
