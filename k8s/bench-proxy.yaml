@@ -31,6 +31,10 @@ data:
     global
       log stdout format raw local0 info
       maxconn 4000
+      # One thread: with more, two queries arriving together can both pick the
+      # same pod, and one waits there while another pod is idle. The container
+      # is limited to 1 CPU, so more threads would add no capacity.
+      nbthread 1
       # Room to read the tool name from a request body with long SQL.
       tune.bufsize 65536
 
@@ -99,7 +103,7 @@ spec:
         app: bench-mcp-proxy
       annotations:
         # Bump to roll the proxy after changing the ConfigMap.
-        bench-mcp-proxy/config-rev: "2"
+        bench-mcp-proxy/config-rev: "3"
     spec:
       automountServiceAccountToken: false
       securityContext:
