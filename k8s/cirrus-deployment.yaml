@@ -38,6 +38,8 @@ spec:
       # The server never calls the Kubernetes API; a mounted token was readable
       # through DuckDB in the 2026-11-06 incident.
       automountServiceAccountToken: false
+      # The 30 s default plus the preStop sleep below.
+      terminationGracePeriodSeconds: 40
       # Non-root, matching the image's app user (uid/gid 10001). fsGroup makes the
       # mounted token files readable by the app's group.
       securityContext:
@@ -66,11 +68,11 @@ spec:
         # The current release, the same digest prod pins (k8s/deployment.yaml).
         # Pinned by digest so both replicas converge on one build. APP_VERSION
         # below must match the tag; CI checks it.
-        image: ghcr.io/schmidtdse/geo-query:v0.23.0@sha256:04e53d0aba0da0858d5fe459dbfaa55c16c51188fbd31d4e09d3d27de8ece0d1
+        image: ghcr.io/schmidtdse/geo-query:v0.26.0@sha256:00dee20ace4ca6cbcda078e6a2975afc28ee4a5f148cda659fef7255d79d5def
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.23.0"
+          value: "v0.26.0"
         # COPY in `query` is refused: models save files with export_results (#388).
         - name: QUERY_WRITES
           value: "refuse"
@@ -128,6 +130,10 @@ spec:
           value: "rustfs-s3.rustfs.svc.cluster.local:9000"
         - name: S3_DEFAULT_USE_SSL
           value: "false"
+        # Read every 30 s to check that the pod reaches storage (#675). There is no
+        # proxy here to route on it, but while it fails, queries are refused at once.
+        - name: STORAGE_PROBE
+          value: "s3://public-data/stac/catalog.json"
         - name: MCP_PUBLIC_BASE_URL
           value: "https://duckdb-mcp.carlboettiger.info"
         # Pod's cgroup memory limit → DuckDB memory_limit (~80%) (#270).
@@ -164,6 +170,12 @@ spec:
             ephemeral-storage: 50Gi
         ports:
         - containerPort: 8000
+        # Keep serving while Traefik drops this pod from its routes. Without it,
+        # requests sent to a stopping pod time out or answer 502.
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 10
         # Readiness uses /readyz, which also fails while the pod has no STAC
         # catalog (#429) or is low on spill disk (#428), so the Service sends
         # requests to other replicas. Liveness stays on /healthz.
