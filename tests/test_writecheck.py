@@ -1,4 +1,5 @@
 """Statement checks for caller SQL (#388). No server import: safe to run anywhere."""
+import duckdb
 import pytest
 
 import writecheck
@@ -28,6 +29,25 @@ def test_single_select_accepts_one_select(sql):
 def test_single_select_refuses_everything_else(sql):
     err = writecheck.single_select_error(sql, "register_hex_tiles")
     assert err and err.startswith("SQL Error: register_hex_tiles")
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT 1 AS a;", "SELECT 1 AS a"),
+    ("SELECT 1 AS a ;;\n", "SELECT 1 AS a"),
+    ("SELECT 1 AS a; -- done;", "SELECT 1 AS a"),
+    ("SELECT 1 AS a /* x */ ; /* y */ ;", "SELECT 1 AS a /* x */"),
+    ("SELECT 'é;' AS é;", "SELECT 'é;' AS é"),
+    ("SELECT $$;$$;", "SELECT $$;$$"),
+    # Nothing to strip: unchanged, whitespace included
+    ("SELECT ';'", "SELECT ';'"),
+    ("SELECT 1 AS a -- b;", "SELECT 1 AS a -- b;"),
+    ("SELECT 1 AS a \n", "SELECT 1 AS a \n"),
+])
+def test_strip_trailing_semicolon(sql, expected):
+    out = writecheck.strip_trailing_semicolon(sql)
+    assert out == expected
+    con = duckdb.connect()
+    assert con.sql(f"SELECT * FROM (\n{out}\n)").fetchall() == con.sql(sql).fetchall()
 
 
 def test_writes_allowed_by_default(monkeypatch):

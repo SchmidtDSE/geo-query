@@ -238,6 +238,18 @@ def allowed_client_endpoints() -> set[str]:
     return hosts
 
 
+def bare_endpoint(endpoint: str | None) -> str | None:
+    """`https://host/` as `host`, the form DuckDB's ENDPOINT takes (#669).
+    Only https is dropped: an http:// endpoint is still refused, since it asks
+    for a plain connection. The result still has to pass check_client_endpoint."""
+    if endpoint is None:
+        return None
+    endpoint = endpoint.strip()
+    if endpoint[:8].lower() == "https://":
+        endpoint = endpoint[8:].removesuffix("/")
+    return endpoint
+
+
 def check_client_endpoint(endpoint: str) -> None:
     """Raise ValueError unless `endpoint` is an S3 host this server accepts."""
     host = (endpoint or "").strip().lower()

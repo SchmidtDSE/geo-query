@@ -138,6 +138,32 @@ def test_other_endpoints_rejected(host):
         check_client_endpoint(host)
 
 
+@_pytest.mark.parametrize("given, host", [
+    ("https://s3-west.nrp-nautilus.io", "s3-west.nrp-nautilus.io"),
+    (" HTTPS://s3-west.nrp-nautilus.io/ ", "s3-west.nrp-nautilus.io"),
+    ("s3-west.nrp-nautilus.io", "s3-west.nrp-nautilus.io"),
+])
+def test_https_scheme_is_dropped(given, host):
+    """gpt-oss passes the endpoint as a URL (#669)."""
+    assert s3config.bare_endpoint(given) == host
+    check_client_endpoint(s3config.bare_endpoint(given))
+
+
+@_pytest.mark.parametrize("given", [
+    "http://s3-west.nrp-nautilus.io", "https://10.96.0.1", "https://localhost/",
+    "https://https://s3-west.nrp-nautilus.io", "https://user@s3-west.nrp-nautilus.io",
+    "https://s3-west.nrp-nautilus.io:8080", "https://s3-west.nrp-nautilus.io/public-wdpa",
+    "https://kubernetes.default", "https://", "https://s3-west.nrp-nautilus.io//",
+])
+def test_dropping_the_scheme_admits_no_other_host(given):
+    with _pytest.raises(ValueError):
+        check_client_endpoint(s3config.bare_endpoint(given))
+
+
+def test_no_endpoint_stays_absent():
+    assert s3config.bare_endpoint(None) is None
+
+
 def test_allowed_endpoints_extend_from_env_and_registry(monkeypatch):
     monkeypatch.setenv("S3_ALLOWED_ENDPOINTS", "minio.example.org, other.example.edu")
     monkeypatch.setenv("S3_SOURCES", '[{"name": "x", "s3_prefix": "s3://x/", "secret": {"endpoint": "reg.example.net", "scope": "s3://x"}}]')
