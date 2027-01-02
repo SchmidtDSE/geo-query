@@ -212,7 +212,8 @@ does not run on tags; a release only adds a name to a manifest that already exis
    digest you asked for. `git tag vX.Y.Z` for the source record too — it just no longer
    triggers a build.
 3. In `k8s/deployment.yaml`, set **both** (one commit):
-   - `image: …:vX.Y.Z@sha256:<the same digest>`
+   - `image: …:vX.Y.Z@sha256:<the same digest>`, on the server and on the `node-speed`
+     sidecar
    - the `APP_VERSION` env to `vX.Y.Z`
 4. `kubectl apply -f k8s/deployment.yaml`
 5. `kubectl rollout restart deployment/duckdb-mcp -n biodiversity`

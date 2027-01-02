@@ -9,6 +9,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "k8s"))
 
 import node_speed  # noqa: E402
+import pytest  # noqa: E402
+import yaml  # noqa: E402
 
 
 def _read(*path):
@@ -40,8 +42,9 @@ def test_agent_answers_with_a_percentage():
         agent.server_close()
 
 
-def test_dev_proxy_reads_the_port_and_balances_by_weight():
-    text = _read("k8s", "dev-proxy.yaml")
+@pytest.mark.parametrize("name", ["dev-proxy", "bench-proxy", "proxy", "schmidtdse-proxy"])
+def test_proxies_read_the_port_and_balance_by_weight(name):
+    text = _read("k8s", f"{name}.yaml")
     for backend in ("query_slots", "query_slots_any"):
         block = re.search(rf"    backend {backend}\n(.*?)(?=\n\n|\n---)", text, re.S)[1]
         assert "balance roundrobin" in block   # leastconn ignores weights between idle pods
@@ -59,3 +62,30 @@ def test_the_server_has_no_part_in_it():
 def test_dev_runs_one_image_in_both_containers():
     images = re.findall(r"^\s*image: (\S+)", _read("k8s", "dev-deployment.yaml"), re.M)
     assert len(images) == 2 and len(set(images)) == 1
+
+
+@pytest.mark.parametrize("name", ["dev-deployment", "bench-deployment", "deployment",
+                                  "schmidtdse-deployment"])
+def test_the_sidecar_keeps_the_pod_within_the_nrp_exemption(name):
+    spec = yaml.safe_load(_read("k8s", f"{name}.yaml"))["spec"]["template"]["spec"]
+    requests = {c["name"]: c["resources"]["requests"] for c in spec["containers"]}
+    assert set(requests) == {"server", "node-speed"}
+    assert sum(int(r["memory"].removesuffix("Mi")) for r in requests.values()) <= 2048
+
+
+def test_schmidtdse_policies_let_only_the_proxy_read_the_weight():
+    """A blocked port is silent: every pod would count as fast."""
+    def rules(path, name, direction):
+        policies = {d["metadata"]["name"]: d for d in yaml.safe_load_all(_read("k8s", path))
+                    if d["kind"] == "NetworkPolicy"}
+        peer = {"ingress": "from", "egress": "to"}[direction]
+        return [r[peer] for r in policies[name]["spec"][direction]
+                if node_speed.PORT in [p["port"] for p in r["ports"]]]
+
+    def pods(app):
+        return [[{"podSelector": {"matchLabels": {"app": app}}}]]
+
+    assert rules("schmidtdse-networkpolicy.yaml", "duckdb-mcp-containment",
+                 "ingress") == pods("duckdb-mcp-proxy")
+    assert rules("schmidtdse-proxy.yaml", "duckdb-mcp-proxy-containment",
+                 "egress") == pods("duckdb-mcp")
