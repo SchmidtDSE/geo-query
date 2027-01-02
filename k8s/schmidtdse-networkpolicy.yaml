@@ -68,6 +68,14 @@ spec:
     ports:
     - port: 8000
       protocol: TCP
+  # Only the proxy reads the node-speed sidecar's weight (k8s/node_speed.py).
+  - from:
+    - podSelector:
+        matchLabels:
+          app: duckdb-mcp-proxy
+    ports:
+    - port: 8001
+      protocol: TCP
   egress:
   # Cluster DNS.
   - to:

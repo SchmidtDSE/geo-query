@@ -81,10 +81,13 @@ data:
       default_backend other_calls_any
 
     # One query per pod: a call goes to an idle pod, or waits here for one.
+    # Fast pods get most of them: each pod's node-speed sidecar reports a weight
+    # on port 8001 (k8s/node_speed.py, #669). roundrobin, because leastconn
+    # ignores weights between idle pods. A pod with no sidecar counts as fast.
     backend query_slots
-      balance leastconn
+      balance roundrobin
       option httpchk GET /storagez
-      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1 weight 100 agent-check agent-port 8001 agent-inter 10s
       server-template mcp 16 duckdb-mcp-pods.schmidtdse.svc.cluster.local:8000
 
     # Calls that do not take a query slot.
@@ -96,9 +99,9 @@ data:
 
     # The same two, for when no pod reaches storage.
     backend query_slots_any
-      balance leastconn
+      balance roundrobin
       option httpchk GET /readyz
-      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1 weight 100 agent-check agent-port 8001 agent-inter 10s
       server-template mcp 16 duckdb-mcp-pods.schmidtdse.svc.cluster.local:8000
 
     backend other_calls_any
@@ -123,7 +126,7 @@ spec:
         app: duckdb-mcp-proxy
       annotations:
         # Bump to roll the proxy after changing the ConfigMap.
-        duckdb-mcp-proxy/config-rev: "3"
+        duckdb-mcp-proxy/config-rev: "4"
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -255,4 +258,7 @@ spec:
           app: duckdb-mcp
     ports:
     - port: 8000
+      protocol: TCP
+    # The node-speed sidecar's weight.
+    - port: 8001
       protocol: TCP
