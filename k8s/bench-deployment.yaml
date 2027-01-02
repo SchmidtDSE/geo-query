@@ -10,10 +10,11 @@
 #   instead: ~12 for 8 agent sessions. The HAProxy in bench-proxy.yaml gives
 #   each query to an idle pod; a plain Service would pick pods at random and
 #   queue queries behind busy ones.
-# - replicas stays 0 in this file. A flight runs
+# - replicas stays 0 in this file, so applying it as it is stops every pod:
+#   set replicas to the live count first. A flight runs
 #     kubectl -n biodiversity set image deployment/bench-duckdb-mcp \
-#       server=ghcr.io/schmidtdse/geo-query:<tag>@sha256:<digest of the build under test>
-#     kubectl -n biodiversity set env deployment/bench-duckdb-mcp APP_VERSION=<tag>
+#       '*=ghcr.io/schmidtdse/geo-query:<tag>@sha256:<digest of the build under test>'
+#     kubectl -n biodiversity set env deployment/bench-duckdb-mcp -c server APP_VERSION=<tag>
 #     kubectl -n biodiversity scale deployment/bench-duckdb-mcp --replicas=12
 #     kubectl -n biodiversity scale deployment/bench-mcp-proxy --replicas=1
 #   Scaling both back to 0 afterwards is optional tidying: the pods request
@@ -77,11 +78,11 @@ spec:
       containers:
       - name: server
         # A floor: each flight sets the build under test (see the header).
-        image: ghcr.io/schmidtdse/geo-query:v0.22.0@sha256:32a8fb512c464ac622dd402d2f126a0eb614cba57b7dc4107636c28edde495f0
+        image: ghcr.io/schmidtdse/geo-query:main@sha256:14ff6e4376eeacf9e8dcafc8fe0e8431b94ac757e14aa91bb83e8451529ad84a
         imagePullPolicy: IfNotPresent
         env:
         - name: APP_VERSION
-          value: "v0.22.0"
+          value: "main"
         # COPY in `query` is refused: models save files with export_results
         # (#388). The migration round (glen-benchmark#332, 2026-12-30) found
         # no answers that needed COPY.
@@ -104,6 +105,10 @@ spec:
         # within the hour would come back in ~0 s and skew the latency numbers.
         - name: QUERY_CACHE_TTL
           value: "0"
+        # Read every 30 s to check that the pod reaches storage (#675). /storagez
+        # reports the result and the proxy routes on it.
+        - name: STORAGE_PROBE
+          value: "s3://public-data/stac/catalog.json"
         # Private tile bucket (#594), shared with prod and dev under its own
         # prefix. The write key goes only on connections that never run caller SQL.
         - name: TILE_BUCKET_BASE
@@ -162,7 +167,8 @@ spec:
           # Same sizing as prod and dev: small requests per NRP's usage policy
           # (AGENTS.md → Sizing), high limits for one heavy query.
           requests:
-            memory: 2Gi
+            # With the sidecar's 64Mi, the pod stays at NRP's 2 GiB exemption.
+            memory: 1984Mi
             cpu: 250m
           limits:
             memory: 160Gi
@@ -188,3 +194,26 @@ spec:
           periodSeconds: 30
           timeoutSeconds: 10
           failureThreshold: 6
+      # Times the CPU every 2 minutes so that the proxy sends queries to pods on
+      # fast nodes first (#669, item 14). NRP only: the server does not know about
+      # it. Same image as the server, so there is nothing more to pull;
+      # a flight sets the image of both containers.
+      - name: node-speed
+        image: ghcr.io/schmidtdse/geo-query:main@sha256:14ff6e4376eeacf9e8dcafc8fe0e8431b94ac757e14aa91bb83e8451529ad84a
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-I", "/app/k8s/node_speed.py"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          # Half a second on 32 processes every 2 minutes: 0.13 cores on average.
+          requests:
+            memory: 64Mi
+            cpu: 50m
+          limits:
+            memory: 512Mi
+            cpu: 32
+        ports:
+        - containerPort: 8001
