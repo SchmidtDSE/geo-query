@@ -15,8 +15,7 @@
 #   (bench-mcp-server-duckdb:8000) at this proxy, so clients and
 #   MCP_PUBLIC_BASE_URL do not change.
 # - The proxy finds the bench pods through the headless Service below, which
-#   lists only Ready pods, and also checks /readyz itself, so a pod the memory
-#   guard drains stops getting new queries.
+#   lists only Ready pods, and also checks /storagez and /readyz itself.
 # - replicas stays 0 here, like bench-duckdb-mcp. A flight scales both:
 #     kubectl -n biodiversity scale deployment/bench-mcp-proxy --replicas=1
 # - Timeouts sit above the clients' 10-minute MCP timeout, so the client, not
@@ -70,18 +69,39 @@ data:
       bind :8000
       option http-buffer-request
       acl is_query req.body -m reg "\"name\"[[:space:]]*:[[:space:]]*\"query\""
-      use_backend query_slots if is_query
-      default_backend other_calls
+      # Prefer pods that reach object storage (/storagez, #675). When none does,
+      # the storage is at fault and not a pod, so use every ready pod.
+      acl storage_ok nbsrv(query_slots) gt 0
+      use_backend query_slots if is_query storage_ok
+      use_backend query_slots_any if is_query
+      use_backend other_calls if storage_ok
+      default_backend other_calls_any
 
     # One query per pod: a call goes to an idle pod, or waits here for one.
+    # Fast pods get most of them: each pod's node-speed sidecar reports a weight
+    # on port 8001 (k8s/node_speed.py, #669). roundrobin, because leastconn
+    # ignores weights between idle pods. A pod with no sidecar counts as fast.
     backend query_slots
-      balance leastconn
-      option httpchk GET /readyz
-      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1
+      balance roundrobin
+      option httpchk GET /storagez
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1 weight 100 agent-check agent-port 8001 agent-inter 10s
       server-template mcp 48 bench-duckdb-mcp-pods.biodiversity.svc.cluster.local:8000
 
     # Calls that do not take a query slot.
     backend other_calls
+      balance leastconn
+      option httpchk GET /storagez
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none
+      server-template mcp 48 bench-duckdb-mcp-pods.biodiversity.svc.cluster.local:8000
+
+    # The same two, for when no pod reaches storage.
+    backend query_slots_any
+      balance roundrobin
+      option httpchk GET /readyz
+      default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none maxconn 1 weight 100 agent-check agent-port 8001 agent-inter 10s
+      server-template mcp 48 bench-duckdb-mcp-pods.biodiversity.svc.cluster.local:8000
+
+    backend other_calls_any
       balance leastconn
       option httpchk GET /readyz
       default-server check inter 5s fall 1 rise 1 resolvers kube init-addr none
@@ -103,7 +123,7 @@ spec:
         app: bench-mcp-proxy
       annotations:
         # Bump to roll the proxy after changing the ConfigMap.
-        bench-mcp-proxy/config-rev: "3"
+        bench-mcp-proxy/config-rev: "4"
     spec:
       automountServiceAccountToken: false
       securityContext:
